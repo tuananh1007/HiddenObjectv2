@@ -1,0 +1,424 @@
+"""
+Thermal Sequence Dataset for Physics-Guided Hidden Object Detection
+
+Loads synchronized RGB + LWIR thermal video sequences captured after a
+controlled heat pulse.  Each sample contains:
+
+    rgb:          [3, H, W]        Single aligned RGB frame (normalized).
+    thermal_seq:  [T, H, W]        LWIR sequence of T frames (raw temperature).
+    label:        [H, W]           Segmentation ground truth (integer class map).
+    T_amb:        scalar            Estimated ambient temperature.
+    count_gt:     int               Number of hidden objects in the scene.
+    fn:           str               Sample identifier.
+
+Dataset directory structure:
+    root/
+      RGB/          <name>.png       (one RGB frame per scene)
+      Thermal/      <name>/          (folder of T frames: 0000.png … 0007.png)
+                    OR <name>.npy    (pre-stacked [T,H,W] float array)
+      Label/        <name>.png       (segmentation mask)
+      Counts/       <name>.txt       (optional: one integer = object count)
+      train.txt     (one sample name per line)
+      test.txt
+
+Temperature encoding in thermal images:
+    - 16-bit PNG:  raw_value / 100.0 − 273.15  → degrees Celsius
+    - 8-bit PNG:   normalized; use a provided calibration scale
+    - .npy arrays: stored directly as float32 Celsius / Kelvin
+
+The dataset supports two acquisition modes:
+    - heat_pulse:    recordings after an active heat-gun pulse (ΔT = 10–100°F)
+    - passive:       natural diurnal heating/cooling without active pulse
+"""
+
+import os
+import glob
+import numpy as np
+import torch
+import torch.utils.data as data
+from PIL import Image as _PILImage
+
+
+# ---------------------------------------------------------------------------
+# Preprocessing transforms
+# ---------------------------------------------------------------------------
+
+class ThermalSequenceTrainPre:
+    """
+    Preprocessing for training:
+      - Random horizontal flip (geometric augmentation).
+      - Random scale in [0.75, 1.25].
+      - Random crop to (crop_h, crop_w).
+      - ImageNet normalization for RGB.
+      - Per-sequence normalization for thermal (subtract mean, keep scale).
+    """
+
+    def __init__(
+        self,
+        crop_h: int = 480,
+        crop_w: int = 640,
+        mean: list = None,
+        std: list  = None,
+        scale_range: list = None,
+    ):
+        self.crop_h = crop_h
+        self.crop_w = crop_w
+        self.mean = np.array(mean or [0.485, 0.456, 0.406], dtype=np.float32)
+        self.std  = np.array(std  or [0.229, 0.224, 0.225], dtype=np.float32)
+        self.scale_range = scale_range or [0.75, 1.0, 1.25]
+
+    def __call__(self, rgb, thermal_seq, label):
+        """
+        Args:
+            rgb:         [H, W, 3]   uint8 BGR (from OpenCV)
+            thermal_seq: [T, H, W]   float32 temperature values
+            label:       [H, W]      uint8 / int16 class mask
+        Returns:
+            rgb:         [3, crop_h, crop_w]   float32 tensor
+            thermal_seq: [T, crop_h, crop_w]   float32 tensor
+            label:       [crop_h, crop_w]       int64 tensor
+        """
+        H, W = rgb.shape[:2]
+        T = thermal_seq.shape[0]
+
+        # Random scale
+        scale = np.random.choice(self.scale_range)
+        new_h = int(H * scale)
+        new_w = int(W * scale)
+
+        rgb = np.array(_PILImage.fromarray(rgb).resize((new_w, new_h), _PILImage.BILINEAR))
+        label = np.array(_PILImage.fromarray(label).resize((new_w, new_h), _PILImage.NEAREST))
+        # Resize each thermal frame
+        thermal_resized = np.stack([
+            np.array(_PILImage.fromarray(thermal_seq[t], mode='F').resize((new_w, new_h), _PILImage.BILINEAR))
+            for t in range(T)
+        ], axis=0)
+
+        # Pad if smaller than crop
+        pad_h = max(self.crop_h - new_h, 0)
+        pad_w = max(self.crop_w - new_w, 0)
+        if pad_h > 0 or pad_w > 0:
+            rgb = np.pad(rgb, [(0, pad_h), (0, pad_w), (0, 0)], mode='reflect')
+            label = np.pad(label, [(0, pad_h), (0, pad_w)], mode='reflect')
+            thermal_resized = np.pad(
+                thermal_resized, [(0, 0), (0, pad_h), (0, pad_w)], mode='reflect'
+            )
+
+        # Random crop
+        h_off = np.random.randint(0, rgb.shape[0] - self.crop_h + 1)
+        w_off = np.random.randint(0, rgb.shape[1] - self.crop_w + 1)
+        rgb   = rgb[h_off:h_off + self.crop_h, w_off:w_off + self.crop_w]
+        label = label[h_off:h_off + self.crop_h, w_off:w_off + self.crop_w]
+        thermal_resized = thermal_resized[
+            :, h_off:h_off + self.crop_h, w_off:w_off + self.crop_w
+        ]
+
+        # Random horizontal flip
+        if np.random.rand() > 0.5:
+            rgb = np.fliplr(rgb).copy()
+            label = np.fliplr(label).copy()
+            thermal_resized = np.flip(thermal_resized, axis=2).copy()
+
+        # Normalize RGB (ImageNet stats)
+        rgb = rgb.astype(np.float32) / 255.0
+        rgb = (rgb - self.mean) / self.std
+        rgb = rgb.transpose(2, 0, 1)  # HWC → CHW
+
+        return rgb, thermal_resized, label
+
+
+class ThermalSequenceValPre:
+    """
+    Preprocessing for validation/test: only normalization, no augmentation.
+    """
+
+    def __init__(
+        self,
+        mean: list = None,
+        std: list  = None,
+    ):
+        self.mean = np.array(mean or [0.485, 0.456, 0.406], dtype=np.float32)
+        self.std  = np.array(std  or [0.229, 0.224, 0.225], dtype=np.float32)
+
+    def __call__(self, rgb, thermal_seq, label):
+        rgb = rgb.astype(np.float32) / 255.0
+        rgb = (rgb - self.mean) / self.std
+        rgb = rgb.transpose(2, 0, 1)
+        return rgb, thermal_seq, label
+
+
+# ---------------------------------------------------------------------------
+# Dataset
+# ---------------------------------------------------------------------------
+
+class ThermalSequenceDataset(data.Dataset):
+    """
+    Dataset for loading synchronized RGB + LWIR thermal video sequences.
+
+    Handles the two thermal data formats used in HiddenFruits:
+      1. Pre-stacked .npy:  <sample_name>.npy  →  float32 array [T, H, W]
+      2. Frame sequence:    <sample_name>/  →  sorted list of .png files
+         16-bit PNG decoded as raw_value / 100.0 − 273.15 °C
+
+    Args:
+        setting:    Dict with dataset paths and config.
+        split_name: 'train' or 'val'.
+        preprocess: Callable preprocessing transform.
+        num_frames: Number of temporal frames T to load.
+    """
+
+    def __init__(self, setting: dict, split_name: str, preprocess=None, num_frames: int = 8):
+        super().__init__()
+        assert split_name in ('train', 'val')
+        self.split = split_name
+        self.preprocess = preprocess
+        self.num_frames = num_frames
+
+        # Paths
+        self.rgb_root      = setting['rgb_root']
+        self.rgb_format    = setting.get('rgb_format', '.png')
+        self.thermal_root  = setting['thermal_root']
+        self.thermal_format = setting.get('thermal_format', '.npy')
+        self.gt_root       = setting['gt_root']
+        self.gt_format     = setting.get('gt_format', '.png')
+        self.gt_transform  = setting.get('transform_gt', False)
+        self.count_root    = setting.get('count_root', None)
+        self.class_names   = setting.get('class_names', [])
+
+        source = setting['train_source'] if split_name == 'train' else setting['eval_source']
+        self.file_names = self._read_source(source)
+
+    def _read_source(self, source_path: str):
+        with open(source_path) as f:
+            return [line.strip() for line in f if line.strip()]
+
+    def __len__(self):
+        return len(self.file_names)
+
+    def __getitem__(self, index: int):
+        name = self.file_names[index]
+
+        # ---- RGB ---------------------------------------------------
+        rgb_path = os.path.join(self.rgb_root, name + self.rgb_format)
+        if not os.path.exists(rgb_path):
+            raise FileNotFoundError(f"RGB image not found: {rgb_path}")
+        # Use PIL instead of cv2 to avoid numpy 1.26.4 ABI dtype corruption
+        rgb = np.array(_PILImage.open(rgb_path).convert('RGB'), dtype=np.uint8)
+
+        # ---- Thermal Sequence --------------------------------------
+        thermal_seq = self._load_thermal(name)        # [T, H, W] float32
+
+        # Estimate ambient temperature from the last frame's background
+        # (or from a scene-wide percentile if full coverage is available)
+        T_amb = float(np.percentile(thermal_seq[-1], 10))
+
+        # ---- Ground Truth ------------------------------------------
+        gt_path = os.path.join(self.gt_root, name + self.gt_format)
+        if not os.path.exists(gt_path):
+            raise FileNotFoundError(f"Label not found: {gt_path}")
+        label = np.array(_PILImage.open(gt_path).convert('L'), dtype=np.int32)
+        if self.gt_transform:
+            label = label - 1  # shift 1-indexed to 0-indexed
+
+        # ---- Count (optional) -------------------------------------
+        count_gt = -1
+        if self.count_root is not None:
+            cnt_path = os.path.join(self.count_root, name + '.txt')
+            if os.path.exists(cnt_path):
+                with open(cnt_path) as f:
+                    count_gt = int(f.read().strip())
+
+        # ---- Preprocessing ----------------------------------------
+        if self.preprocess is not None:
+            rgb, thermal_seq, label = self.preprocess(rgb, thermal_seq, label)
+
+        # ---- Convert to tensors -----------------------------------
+        rgb_t     = torch.from_numpy(np.ascontiguousarray(rgb)).float()
+        therm_t   = torch.from_numpy(np.ascontiguousarray(thermal_seq)).float()
+        label_t   = torch.from_numpy(np.ascontiguousarray(label)).long()
+        T_amb_t   = torch.tensor(T_amb, dtype=torch.float32)
+        count_t   = torch.tensor(count_gt, dtype=torch.float32)
+
+        return {
+            'data':        rgb_t,        # [3, H, W]
+            'thermal_seq': therm_t,      # [T, H, W]
+            'label':       label_t,      # [H, W]
+            'T_amb':       T_amb_t,      # scalar
+            'count_gt':    count_t,      # scalar (-1 if unavailable)
+            'fn':          name,
+            'n':           len(self.file_names),
+        }
+
+    def _load_thermal(self, name: str) -> np.ndarray:
+        """
+        Load thermal video sequence.
+
+        Supports two formats:
+          1. .npy file: float32 array [T, H, W]
+          2. Directory of PNG files: sorted list of 16-bit grayscale images
+             decoded as: temp_celsius = raw_uint16 / 100.0 − 273.15
+        """
+        npy_path = os.path.join(self.thermal_root, name + '.npy')
+        if os.path.exists(npy_path):
+            seq = np.load(npy_path).astype(np.float32)
+            # Ensure shape [T, H, W]
+            if seq.ndim == 2:
+                seq = seq[np.newaxis]   # single frame
+        else:
+            # Load from directory of PNG files
+            seq_dir = os.path.join(self.thermal_root, name)
+            if os.path.isdir(seq_dir):
+                frame_paths = sorted(glob.glob(os.path.join(seq_dir, '*.png')))
+                if not frame_paths:
+                    frame_paths = sorted(glob.glob(os.path.join(seq_dir, '*.tiff')))
+                # Lazy import: cv2 only needed for 16-bit PNG thermal sequences.
+                # KFuji/LLVIP use .npy so this branch is rarely executed.
+                try:
+                    import cv2 as _cv2
+                    _cv2_read = lambda p: _cv2.imread(p, _cv2.IMREAD_ANYDEPTH)
+                except ImportError:
+                    # PIL fallback: open as-is; 16-bit PNG gives mode 'I'
+                    def _cv2_read(p):
+                        arr = np.array(_PILImage.open(p))
+                        return arr.view(np.uint16) if arr.dtype == np.int32 else arr
+
+                frames = []
+                for fp in frame_paths:
+                    img = _cv2_read(fp)
+                    if img is None:
+                        continue
+                    if img.dtype == np.uint16:
+                        # FLIR LWIR encoding: raw / 100 − 273.15 → °C
+                        img = img.astype(np.float32) / 100.0 - 273.15
+                    else:
+                        img = img.astype(np.float32)
+                    frames.append(img)
+                seq = np.stack(frames, axis=0) if frames else np.zeros((1, 480, 640), np.float32)
+            else:
+                raise FileNotFoundError(
+                    f"Thermal data not found for '{name}'. "
+                    f"Expected: {npy_path} or directory {seq_dir}"
+                )
+
+        # Ensure we have exactly num_frames by temporal interpolation or truncation
+        seq = self._fix_temporal_length(seq)
+        return seq
+
+    def _fix_temporal_length(self, seq: np.ndarray) -> np.ndarray:
+        """
+        Resample sequence to exactly self.num_frames frames.
+        Uses linear interpolation if needed.
+        """
+        T_orig = seq.shape[0]
+        if T_orig == self.num_frames:
+            return seq
+        if T_orig == 1:
+            return np.repeat(seq, self.num_frames, axis=0)
+
+        # Linear interpolation along the time axis
+        indices = np.linspace(0, T_orig - 1, self.num_frames)
+        lo = np.floor(indices).astype(int)
+        hi = np.clip(lo + 1, 0, T_orig - 1)
+        w  = (indices - lo).astype(np.float32)
+
+        out = (1 - w[:, None, None]) * seq[lo] + w[:, None, None] * seq[hi]
+        return out.astype(np.float32)
+
+    def get_length(self):
+        return len(self.file_names)
+
+
+# ---------------------------------------------------------------------------
+# DataLoader factory
+# ---------------------------------------------------------------------------
+
+def get_train_loader(engine, cfg, num_frames: int = 8):
+    """
+    Create training DataLoader for HiddenFruits thermal sequences.
+
+    Args:
+        engine: HiddenObjectv1-compatible Engine (handles distributed sampling).
+        cfg:    EasyDict config (see configs/config_hiddenfruits.py).
+        num_frames: Number of LWIR frames per sample.
+
+    Returns:
+        (DataLoader, Sampler or None)
+    """
+    import torch.distributed as dist
+    from torch.utils.data import DataLoader, DistributedSampler
+
+    setting = {
+        'rgb_root':      cfg.rgb_root_folder,
+        'rgb_format':    cfg.rgb_format,
+        'thermal_root':  cfg.thermal_root_folder,
+        'thermal_format': cfg.thermal_format,
+        'gt_root':       cfg.gt_root_folder,
+        'gt_format':     cfg.gt_format,
+        'transform_gt':  cfg.gt_transform,
+        'count_root':    getattr(cfg, 'count_root_folder', None),
+        'train_source':  cfg.train_source,
+        'eval_source':   cfg.eval_source,
+        'class_names':   cfg.class_names,
+    }
+
+    preprocess = ThermalSequenceTrainPre(
+        crop_h=cfg.image_height,
+        crop_w=cfg.image_width,
+        mean=cfg.norm_mean.tolist(),
+        std=cfg.norm_std.tolist(),
+        scale_range=getattr(cfg, 'train_scale_array', [0.75, 1.0, 1.25]),
+    )
+
+    dataset = ThermalSequenceDataset(setting, 'train', preprocess, num_frames)
+
+    sampler = None
+    if engine.distributed:
+        sampler = DistributedSampler(dataset)
+
+    loader = DataLoader(
+        dataset,
+        batch_size=cfg.batch_size,
+        num_workers=cfg.num_workers,
+        drop_last=True,
+        shuffle=(sampler is None),
+        sampler=sampler,
+        pin_memory=True,
+    )
+
+    return loader, sampler
+
+
+def get_val_loader(cfg, num_frames: int = 8):
+    """Create validation DataLoader."""
+    from torch.utils.data import DataLoader
+
+    setting = {
+        'rgb_root':      cfg.rgb_root_folder,
+        'rgb_format':    cfg.rgb_format,
+        'thermal_root':  cfg.thermal_root_folder,
+        'thermal_format': cfg.thermal_format,
+        'gt_root':       cfg.gt_root_folder,
+        'gt_format':     cfg.gt_format,
+        'transform_gt':  cfg.gt_transform,
+        'count_root':    getattr(cfg, 'count_root_folder', None),
+        'train_source':  cfg.train_source,
+        'eval_source':   cfg.eval_source,
+        'class_names':   cfg.class_names,
+    }
+
+    preprocess = ThermalSequenceValPre(
+        mean=cfg.norm_mean.tolist(),
+        std=cfg.norm_std.tolist(),
+    )
+
+    dataset = ThermalSequenceDataset(setting, 'val', preprocess, num_frames)
+
+    loader = DataLoader(
+        dataset,
+        batch_size=1,
+        num_workers=4,
+        shuffle=False,
+        pin_memory=True,
+    )
+
+    return loader, dataset

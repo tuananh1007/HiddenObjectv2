@@ -1,0 +1,54 @@
+# Conda environment for HiddenObject: Physics-Guided Vision
+# Tested on: RTX 4060 (8 GB VRAM), Ubuntu 22.04, CUDA 12.1
+#
+# Create:  conda env create -f environment.yml
+# Activate: conda activate hiddenobjectv2
+#
+# After activation, build the selective-scan CUDA extension:
+#   cd Code/HiddenObjectv1/models/encoders/selective_scan
+#   pip install -e .
+
+name: hiddenobjectv2
+
+channels:
+  - pytorch
+  - nvidia
+  - conda-forge
+  - defaults
+
+dependencies:
+  - python=3.10
+  - pip
+
+  # Core deep learning (PyTorch 2.1 + CUDA 12.1 — RTX 4060 compatible)
+  - pytorch::pytorch=2.1.0
+  - pytorch::torchvision=0.16.0
+  - pytorch::pytorch-cuda=12.1
+
+  # Conda-managed
+  - pillow
+
+  - pip:
+    # Vision + ML utilities
+    - timm==0.4.12           # Vision transformers — HiddenObjectv1 requires this exact version
+    - einops>=0.6.0
+    - scipy>=1.7.0
+
+    # Data utilities
+    - easydict>=1.9
+    - opencv-python>=4.5.0
+    - numpy>=1.24.0
+    - tqdm>=4.40.0
+
+    # Mamba SSM (required for HiddenObjectv1 VMamba backbone)
+    - causal-conv1d>=1.2.0
+    - mamba-ssm>=2.0.0
+
+    # Logging / monitoring
+    - tensorboardX>=2.2
+
+    # Evaluation helpers
+    - fvcore                 # FLOP counting
+
+    # Development
+    - pytest

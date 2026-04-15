@@ -1,0 +1,40 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "HiddenObject: Physics-Regularized Latent Representations for Hidden Object Inference from Thermal Dynamics"
+version: "1.0.0"
+date-released: "2026"
+url: "https://github.com/YOUR_ORG/HiddenObject-PhysicsGuided"
+license: MIT
+
+authors:
+  - family-names: Vu
+    given-names: Tuan-Anh
+    affiliation: "Department of Mechanical and Aerospace Engineering, University of California, Los Angeles"
+    email: tuananh.vu@ucla.edu
+  - family-names: Jawed
+    given-names: M. Khalid
+    affiliation: "Department of Mechanical and Aerospace Engineering, University of California, Los Angeles"
+    email: khalidjm@seas.ucla.edu
+
+preferred-citation:
+  type: article
+  title: "Physics-Regularized Latent Representations for Hidden Object Inference from Thermal Dynamics"
+  authors:
+    - family-names: Vu
+      given-names: Tuan-Anh
+    - family-names: Jawed
+      given-names: M. Khalid
+  journal: "International Journal of Computer Vision"
+  year: 2026
+  notes: "Special Issue on Responsible Imaging"
+
+keywords:
+  - thermal segmentation
+  - hidden object detection
+  - physics-informed neural networks
+  - Fourier heat diffusion
+  - Newton's cooling law
+  - VMamba
+  - multimodal fusion
+  - responsible imaging
