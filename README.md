@@ -1,7 +1,9 @@
 # Physics-Regularized Latent Representations for Hidden Object Inference from Thermal Dynamics
 
 **Tuan-Anh Vu · M. Khalid Jawed**
+
 Department of Mechanical and Aerospace Engineering, University of California, Los Angeles
+
 *International Journal of Computer Vision (IJCV), Special Issue on Responsible Imaging*
 
 ---
