@@ -81,6 +81,33 @@ os.environ['MASTER_PORT'] = '16006'
 
 
 # ---------------------------------------------------------------------------
+# Distributed helper
+# ---------------------------------------------------------------------------
+
+def average_gradients(params, world_size):
+    """
+    Replace the gradients of `params` by their mean over all processes.
+
+    DistributedDataParallel does this for a forward pass that goes through the wrapper.
+    Stage 1 calls forward_physics_pretrain on the unwrapped model, so it has to be done
+    explicitly; without it every process trains its own copy of the parameters.
+    Every process must call this with the same parameters having gradients, which holds
+    here because all processes run the same graph. One all-reduce per call.
+    """
+    grads = [p.grad for p in params if p.grad is not None]
+    if not grads:
+        return
+    flat = torch.cat([g.reshape(-1) for g in grads])
+    dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+    flat.div_(world_size)
+    offset = 0
+    for g in grads:
+        n = g.numel()
+        g.copy_(flat[offset:offset + n].view_as(g))
+        offset += n
+
+
+# ---------------------------------------------------------------------------
 # Evaluator (simple validation loop)
 # ---------------------------------------------------------------------------
 
@@ -287,6 +314,12 @@ with Engine(custom_parser=parser) as engine:
             engine.update_iteration(epoch, idx)
             batch = next(dataloader)
 
+            # Learning rate of this iteration, set before the optimizer step
+            cur_iter = (epoch - 1) * config.niters_per_epoch + idx
+            lr_now = lr_s1.get_lr(cur_iter)
+            for pg in optimizer_s1.param_groups:
+                pg['lr'] = lr_now
+
             rgb       = batch['data'].to(device, non_blocking=True)
             therm_seq = batch['thermal_seq'].to(device, non_blocking=True)
             T_amb_b   = batch['T_amb'].to(device, non_blocking=True)
@@ -299,13 +332,11 @@ with Engine(custom_parser=parser) as engine:
 
             optimizer_s1.zero_grad()
             pde_loss.backward()
+            if engine.distributed:
+                # Keep the PhysicsEncoder identical on all processes (see average_gradients)
+                average_gradients(phy_params, engine.world_size)
             torch.nn.utils.clip_grad_norm_(phy_params, max_norm=1.0)
             optimizer_s1.step()
-
-            cur_iter = (epoch - 1) * config.niters_per_epoch + idx
-            lr_now = lr_s1.get_lr(cur_iter)
-            for pg in optimizer_s1.param_groups:
-                pg['lr'] = lr_now
 
             sum_pde += pde_loss.item()
             pbar.set_description(
@@ -327,6 +358,8 @@ with Engine(custom_parser=parser) as engine:
     logger.info('Stage 2: Joint Fine-Tuning')
     logger.info(f'  Epochs: {config.nepochs - config.stage1_epochs}')
     logger.info(f'  Full model: backbone + physics encoder + PCAF + decoder.')
+    logger.info(f'  Learning rate: {config.lr:.2e} for the new modules, '
+                f'x{config.backbone_lr_scale} for the backbone.')
     logger.info('=' * 60)
 
     # Unfreeze backbone for joint training
@@ -341,6 +374,12 @@ with Engine(custom_parser=parser) as engine:
         base_lr=config.lr,
         backbone_lr_scale=config.backbone_lr_scale,
     )
+
+    # Learning-rate scale of each group relative to config.lr: 1.0 for the new modules,
+    # config.backbone_lr_scale for the backbone. The schedule below multiplies by it;
+    # writing one value to every group would cancel the backbone's lower rate.
+    lr_scales = [pg['lr'] for pg in _model.parameter_groups(
+        base_lr=1.0, backbone_lr_scale=config.backbone_lr_scale)]
 
     optimizer = torch.optim.AdamW(
         param_groups, betas=(0.9, 0.999), weight_decay=config.weight_decay
@@ -423,6 +462,14 @@ with Engine(custom_parser=parser) as engine:
             engine.update_iteration(global_epoch, idx)
             batch = next(dataloader)
 
+            # Learning rate of this iteration, set before the optimizer step: the
+            # schedule value times each group's scale. (Rates stored in a restored
+            # optimizer are therefore never used.)
+            cur_iter = (epoch - 1) * config.niters_per_epoch + idx
+            lr_now = lr_s2.get_lr(cur_iter)
+            for pg, scale in zip(optimizer.param_groups, lr_scales):
+                pg['lr'] = lr_now * scale
+
             rgb       = batch['data'].to(device, non_blocking=True)
             therm_seq = batch['thermal_seq'].to(device, non_blocking=True)
             label     = batch['label'].to(device, non_blocking=True)
@@ -438,8 +485,15 @@ with Engine(custom_parser=parser) as engine:
                 T_amb=T_amb_b.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1),
             )
 
+            # Backpropagate this process's own loss: DistributedDataParallel averages
+            # the gradients over the processes. The mean loss over the processes is for
+            # logging only; backpropagating through it would divide every gradient by
+            # world_size on top of that average.
             if engine.distributed:
-                total_loss = all_reduce_tensor(total_loss, world_size=engine.world_size)
+                loss_value = all_reduce_tensor(
+                    total_loss.detach(), world_size=engine.world_size).item()
+            else:
+                loss_value = total_loss.item()
 
             optimizer.zero_grad()
             total_loss.backward()
@@ -448,18 +502,13 @@ with Engine(custom_parser=parser) as engine:
             )
             optimizer.step()
 
-            cur_iter = (epoch - 1) * config.niters_per_epoch + idx
-            lr_now = lr_s2.get_lr(cur_iter)
-            for pg in optimizer.param_groups:
-                pg['lr'] = lr_now
-
-            sum_total += total_loss.item()
+            sum_total += loss_value
             sum_seg   += losses['seg'].item()
             sum_pde   += losses['pde'].item()
 
             pbar.set_description(
                 f'S2 {epoch}/{stage2_epochs} '
-                f'loss={total_loss.item():.3f} '
+                f'loss={loss_value:.3f} '
                 f'seg={losses["seg"].item():.3f} '
                 f'pde={losses["pde"].item():.4f} '
                 f'lr={lr_now:.2e}'
