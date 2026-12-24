@@ -13,7 +13,7 @@ Every command in both READMEs runs from this folder, the code root. After clonin
 ```
 HiddenObjectv2/
 ├── train.py                   Config-driven 2-stage trainer (reads configs/config_hiddenfruits.py)
-├── eval.py                    Evaluation of train.py checkpoints (mIoU, mAcc, S_α, F_β^w, count MAE)
+├── eval.py                    Evaluation with the config's model (mIoU, mAcc, S_α, F_β^w, count MAE)
 ├── train_privacy.py           Privacy-guided training variant
 ├── evaluate_privacy.py        Privacy check: fruit mIoU and zero-shot FLIR Person mIoU
 ├── v1_train.py                V1 baseline training (standard RGB-T, no physics)
@@ -76,9 +76,12 @@ accepts a Stage 1 physics checkpoint or a full model checkpoint. Checkpoints go 
 (dataset `datasets/HiddenFruits`, VMamba-Small backbone), and dataset, backbone, epochs, batch size and
 learning rate are changed in that file. On the command line it accepts only `--ablate_alpha`,
 `--ablate_k`, `-d/--devices`, `-c/--continue`, `-p/--port`, `--local-rank` and `-n/--dataset_name`
-(the dataset name is ignored). `--continue` currently stops with an error, because the checkpoint is
-restored before the optimizer exists. Each epoch draws `num_train_imgs // batch_size + 1` batches, so with
-the default config (1000 images, batch size 4) the training set needs at least 1004 samples.
+(the dataset name is ignored). An epoch runs `num_train_imgs // batch_size + 1` iterations, or one pass
+over the training set if that is shorter. Checkpoints are written during Stage 2 only, and a run keeps
+only its best epoch (`epoch-<N>.pth`, with `epoch-last.pth` linked to it); `--continue <checkpoint>`
+resumes from one, skipping Stage 1. Runs share one log folder, so move or delete old checkpoints before
+starting a new run without `--continue`. The checkpoint records the `--ablate_alpha` / `--ablate_k`
+setting, and a resume with different flags is refused.
 
 ### Dataset Preparation
 
@@ -116,11 +119,17 @@ Pass `--backbone`, `--img-h`, `--img-w` and `--num-frames` to match the checkpoi
 120×160; `eval_snr_boundary.py`, `eval_adversarial.py`, `eval_flir_detailed.py` and
 `eval_occlusion_analysis.py` use VMamba-Tiny at 373×548.
 
-`eval.py` (`--checkpoint`, `--devices`, `--save-preds`, `--benchmark-latency`) is only for checkpoints
-written by `train.py`. It reads the weights from the key `model` and takes the dataset and backbone from
-`configs/config_hiddenfruits.py`. Checkpoints from `tools/train_synthetic.py` store their weights under
-`model_state`: `eval.py` loads none of them and raises no error, so evaluate those with the
-`tools/eval_*.py` scripts above.
+`eval.py` (`--checkpoint`, `--devices`, `--save-preds`, `--allow-partial`, `--ablate_alpha`, `--ablate_k`)
+builds the model from `configs/config_hiddenfruits.py` and evaluates on the dataset set there; it always
+reports the average latency (`--benchmark-latency` is accepted and has no effect). It reads weights
+written by `train.py` (key `model`) or by `tools/train_synthetic.py` (key `model_state`). If a model
+weight is missing from the checkpoint or has a different shape, or the checkpoint holds weights the model
+lacks, it lists the differences and stops; `--allow-partial` evaluates anyway. Three settings change no
+weight and cannot be checked this way: image size and number of frames must be set in the config as in
+training, and the alpha/k ablation is read from `train.py` checkpoints or, for other checkpoints, taken
+from `--ablate_alpha` / `--ablate_k`. Checkpoints from `tools/train_synthetic.py` match only when the
+config has the backbone, feature sizes and temporal PCAF setting they were trained with, so the
+`tools/eval_*.py` scripts above, which take these on the command line, are usually simpler for them.
 
 ### Visualization
 
@@ -164,10 +173,9 @@ existing folder without asking, so skip the folders you downloaded.
 
 ```bash
 # Synthetic (no download needed)
-# datasets/HiddenFruits, the folder configs/config_hiddenfruits.py (train.py, eval.py) reads.
-# 1004 training samples: train.py draws 251 batches of 4 per epoch with the default config.
+# datasets/HiddenFruits, the folder configs/config_hiddenfruits.py (train.py, eval.py) reads
 python tools/generate_synthetic_data.py \
-    --n-train 1004 --n-test 200 --height 480 --width 640 --frames 8
+    --n-train 1000 --n-test 200 --height 480 --width 640 --frames 8
 
 # Synthetic folders the experiment scripts read
 python tools/generate_synthetic_data.py --out-dir datasets/HiddenFruits_HeatPulse --mode heat_pulse

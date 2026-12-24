@@ -352,11 +352,15 @@ python tools/train_synthetic.py \
 
 The original HiddenFruits_Real command was not released; the one above is reconstructed from the phase 2 and phase 3 scripts. The settings of its CitrusFarm Stage 1 checkpoint are not recorded either; the [code README](HiddenObjectv2/README.md) gives a pre-training command with the tool's default settings. No released script trains VMamba on HiddenFruits_HeatPulse.
 
-**`train.py`** is a separate, config-driven trainer. It takes its dataset, backbone, schedule and log folder from `configs/config_hiddenfruits.py` (by default `datasets/HiddenFruits`, the `v1_small` backbone and 500 epochs) and accepts only `--ablate_alpha`, `--ablate_k`, `-d/--devices`, `-c/--continue`, `--local-rank`, `-p/--port` and `-n/--dataset_name`; the dataset name is ignored, and `--continue` currently stops with an error because the checkpoint is restored before the optimizer exists. Edit the config to change anything else. Each epoch draws `num_train_imgs // batch_size + 1` batches per process, so with the default config each process needs at least 1004 training samples. `python tools/generate_synthetic_data.py --n-train 1004 --n-test 200 --height 480 --width 640 --frames 8` writes such a set to `datasets/HiddenFruits`. The `v1_small` backbone looks for its ImageNet weights at `pretrained/vmamba/vssmsmall_dp03_ckpt_epoch_238.pth`. Unlike `tools/train_synthetic.py`, `train.py` can use several GPUs:
+**`train.py`** is a separate, config-driven trainer. It takes its dataset, backbone, schedule and log folder from `configs/config_hiddenfruits.py` (by default `datasets/HiddenFruits`, the `v1_small` backbone and 500 epochs) and accepts only `--ablate_alpha`, `--ablate_k`, `-d/--devices`, `-c/--continue`, `--local-rank`, `-p/--port` and `-n/--dataset_name`; the dataset name is ignored. Edit the config to change anything else. An epoch runs `num_train_imgs // batch_size + 1` iterations, or one pass over the training set if that is shorter. `python tools/generate_synthetic_data.py --n-train 1000 --n-test 200 --height 480 --width 640 --frames 8` writes a set of the configured size to `datasets/HiddenFruits`. Checkpoints are written during Stage 2 only, and a run keeps only its best epoch (`epoch-<N>.pth`, with `epoch-last.pth` linked to it); `--continue <checkpoint>` resumes from one, skipping Stage 1. Runs share one log folder, so move or delete old checkpoints before starting a new run without `--continue`. The checkpoint records the `--ablate_alpha` / `--ablate_k` setting, and a resume with different flags is refused. The `v1_small` backbone looks for its ImageNet weights at `pretrained/vmamba/vssmsmall_dp03_ckpt_epoch_238.pth`. Unlike `tools/train_synthetic.py`, `train.py` can use several GPUs:
 
 ```bash
 # Single GPU
 python train.py --devices 0
+
+# Resume from the checkpoint train.py kept (the best epoch so far)
+python train.py --devices 0 \
+    --continue logs/HiddenFruits_v1_small_task2_physics/checkpoint/epoch-last.pth
 
 # Multi-GPU distributed training
 python -m torch.distributed.launch --nproc_per_node=4 train.py --devices 0,1,2,3
@@ -405,16 +409,16 @@ python tools/eval_flir_detailed.py \
     --out-json logs/eval_flir_person_indomain_vmamba.json
 ```
 
-`eval.py` evaluates checkpoints from `train.py` only, on the dataset set in `configs/config_hiddenfruits.py`:
+`eval.py` builds the model from `configs/config_hiddenfruits.py` and evaluates a checkpoint on the dataset set there:
 
 ```bash
-# train.py keeps the best epoch as epoch-<N>.pth
+# train.py keeps the best epoch as epoch-<N>.pth and links epoch-last.pth to it
 python eval.py \
-    --checkpoint logs/HiddenFruits_v1_small_task2_physics/checkpoint/epoch-[0-9]*.pth \
+    --checkpoint logs/HiddenFruits_v1_small_task2_physics/checkpoint/epoch-last.pth \
     --devices 0
 ```
 
-Do not pass it a `tools/train_synthetic.py` checkpoint. Those store their weights under a different key, so `eval.py` loads none of them, raises no error, and reports metrics for a model without your trained weights.
+It reads weights written by `train.py` or by `tools/train_synthetic.py`. The checkpoint must come from a model with the configured backbone, feature sizes and temporal PCAF setting: if a model weight is missing from the checkpoint or has a different shape, or the checkpoint holds weights the model lacks, `eval.py` lists the differences and stops (`--allow-partial` evaluates anyway). Image size and number of frames do not change any weight, so `eval.py` cannot check them: set them in the config as in training. The `--ablate_alpha` / `--ablate_k` setting is read from `train.py` checkpoints; for other checkpoints pass the flags to `eval.py`. For `tools/train_synthetic.py` checkpoints the specialized scripts below are usually simpler, because they take the model settings on the command line.
 
 **Metrics reported by `eval.py`:**
 - `mIoU`, `mAcc` — standard segmentation, plus IoU per class

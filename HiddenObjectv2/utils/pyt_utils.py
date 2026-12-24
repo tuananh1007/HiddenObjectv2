@@ -229,7 +229,8 @@ def extant_file(x):
 
 
 def link_file(src, target):
-    if os.path.isdir(target) or os.path.isfile(target):
+    # lexists also sees a symlink whose target was deleted, which isdir/isfile miss
+    if os.path.lexists(target):
         os.system('rm -rf {}'.format(target))
     os.system('ln -s {} {}'.format(src, target))
 

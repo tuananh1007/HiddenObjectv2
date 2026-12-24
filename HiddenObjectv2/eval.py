@@ -22,6 +22,19 @@ Metrics computed:
 Usage:
     python eval.py --checkpoint logs/.../checkpoint/epoch-500.pth \
                    --devices 0
+
+The model is built from configs/config_hiddenfruits.py, so the checkpoint must come from a
+model with that configuration (backbone, image size, number of frames, temporal PCAF).
+Weights are read from the key 'model' (written by train.py), 'model_state' (written by
+tools/train_synthetic.py) or 'state_dict', or from a bare state dict. If any model weight is
+missing from the checkpoint or has a different shape, or the checkpoint holds weights the
+model lacks, the script stops with the list instead of evaluating a different or partly
+initialised model; --allow-partial overrides this.
+
+Image size and number of frames do not change any weight shape, so the check cannot see
+them: set them in the config to the values used in training. The same holds for the
+alpha/k ablations: train.py records them in its checkpoints and eval.py applies what is
+recorded; for other checkpoints pass --ablate_alpha / --ablate_k as in training.
 """
 
 import os
@@ -55,7 +68,109 @@ parser.add_argument('--devices',    type=str, default='0',
 parser.add_argument('--save-preds', action='store_true',
                     help='Save prediction images to log_dir/preds/')
 parser.add_argument('--benchmark-latency', action='store_true',
-                    help='Measure average inference latency')
+                    help='Has no effect: the average latency is always measured and reported')
+parser.add_argument('--ablate_alpha', action='store_true',
+                    help='Evaluate a model trained with --ablate_alpha (constant alpha_map). '
+                         'Not needed for train.py checkpoints that record the setting')
+parser.add_argument('--ablate_k',     action='store_true',
+                    help='Evaluate a model trained with --ablate_k (constant k_map). '
+                         'Not needed for train.py checkpoints that record the setting')
+parser.add_argument('--allow-partial', action='store_true',
+                    help='Evaluate even if the checkpoint does not match the model: weights '
+                         'missing from it or of a different shape keep their initial values, '
+                         'and weights the model lacks are ignored')
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint loading
+# ---------------------------------------------------------------------------
+
+# State-dict entries of the loss modules: constant kernels used only to compute training
+# losses. train.py and tools/train_synthetic.py name these modules differently, and
+# inference does not read them, so they are left out of the comparison below.
+LOSS_PREFIXES = ('physics_loss.', 'pde_loss.', 'contrastive_loss.', 'criterion.',
+                 'count_criterion.')
+
+# Entries tools/train_synthetic.py adds for its MoCo contrastive loss (--use-moco): a
+# momentum copy of the encoder, projection heads and the key queue. Training only.
+TRAINING_ONLY_PREFIXES = LOSS_PREFIXES + ('encoder_k.', 'proj_q.', 'proj_k.', 'moco_queue')
+
+def extract_state_dict(ckpt):
+    """
+    Return (state_dict, key) for a loaded checkpoint.
+
+    train.py stores the weights under 'model', tools/train_synthetic.py under
+    'model_state'; 'state_dict' and a bare state dict are accepted too (key is None).
+    """
+    if isinstance(ckpt, dict):
+        for key in ('model', 'model_state', 'state_dict'):
+            if isinstance(ckpt.get(key), dict):
+                return ckpt[key], key
+    return ckpt, None
+
+
+def load_weights(model, ckpt, allow_partial=False):
+    """
+    Load checkpoint weights into the model and report exactly what was loaded.
+
+    Raises RuntimeError unless allow_partial is set if a model weight is missing from the
+    checkpoint or has a different shape, or if the checkpoint holds weights the model does
+    not have (a sign that it was trained with a different architecture, for example with
+    temporal PCAF when the config has it off). Entries used only in training are ignored.
+    """
+    state, key = extract_state_dict(ckpt)
+    if not isinstance(state, dict) or not all(isinstance(k, str) for k in state):
+        raise RuntimeError(f'Checkpoint holds no state dict (found {type(state).__name__}).')
+
+    # Strip the 'module.' prefix of checkpoints saved from DataParallel / DDP
+    state = {(k[len('module.'):] if k.startswith('module.') else k): v
+             for k, v in state.items()}
+
+    state      = {k: v for k, v in state.items() if not k.startswith(TRAINING_ONLY_PREFIXES)}
+    own        = {k: v for k, v in model.state_dict().items()
+                  if not k.startswith(LOSS_PREFIXES)}
+
+    def shape_of(value):
+        """Shape of a checkpoint entry, or a description if it is not a tensor."""
+        return tuple(value.shape) if torch.is_tensor(value) else f'not a tensor: {type(value).__name__}'
+
+    missing    = [k for k in own if k not in state]
+    mismatched = [k for k in own if k in state and shape_of(state[k]) != tuple(own[k].shape)]
+    unexpected = [k for k in state if k not in own]
+    loadable   = {k: state[k] for k in own if k in state and k not in mismatched}
+
+    source = f"key '{key}'" if key else 'bare state dict'
+    logger.info(f'  Weights read from {source}: {len(loadable)} of {len(own)} model tensors '
+                f'matched; {len(missing)} missing, {len(mismatched)} with a different shape, '
+                f'{len(unexpected)} checkpoint entries not in the model.')
+
+    if missing or mismatched or unexpected:
+        lines = ['Checkpoint does not match the model built from configs/config_hiddenfruits.py.']
+        if missing:
+            lines.append(f'  Missing from the checkpoint ({len(missing)}), e.g.: '
+                         + ', '.join(missing[:5]))
+        if mismatched:
+            lines.append(f'  Different shape ({len(mismatched)}), e.g.: ' + ', '.join(
+                f'{k} (checkpoint {shape_of(state[k])}, model {tuple(own[k].shape)})'
+                for k in mismatched[:5]))
+        if unexpected:
+            lines.append(f'  Not in the model ({len(unexpected)}), e.g.: '
+                         + ', '.join(unexpected[:5]))
+        lines.append('  Evaluate a checkpoint with the configuration it was trained with. '
+                     'Checkpoints from tools/train_synthetic.py are normally evaluated with '
+                     'the tools/eval_*.py scripts, which take --backbone, --img-h, --img-w '
+                     'and --num-frames.')
+        if not allow_partial:
+            lines.append('  Pass --allow-partial to evaluate anyway.')
+            raise RuntimeError('\n'.join(lines))
+        for line in lines:
+            logger.warning(line)
+        logger.warning('  Continuing because --allow-partial is set: model weights listed '
+                       'above keep their initial values, and checkpoint entries the model '
+                       'lacks are ignored.')
+
+    model.load_state_dict(loadable, strict=False)
+    return len(loadable), len(own)
 
 
 # ---------------------------------------------------------------------------
@@ -162,17 +277,68 @@ def main():
     # -----------------------------------------------------------------------
     # Build model
     # -----------------------------------------------------------------------
-    criterion = nn.CrossEntropyLoss(reduction='mean', ignore_index=config.background)
-    model = HiddenObjectsTask2(cfg=config, criterion=None)
-    model.to(device)
-
-    # Load checkpoint
     logger.info(f'Loading checkpoint: {args.checkpoint}')
     ckpt = torch.load(args.checkpoint, map_location='cpu')
-    state = ckpt.get('model', ckpt)
-    # Strip 'module.' prefix if saved from DDP
-    state = {k.replace('module.', ''): v for k, v in state.items()}
-    model.load_state_dict(state, strict=False)
+
+    # BatchNorm epsilon is not stored in a checkpoint. train.py builds the model with a
+    # criterion, which makes HiddenObjectsTask2 re-initialise its decoder, PCAF and
+    # count-guided attention with bn_eps from the config; tools/train_synthetic.py leaves
+    # the PyTorch default. Build the model the way the checkpoint's trainer did, so that
+    # evaluation reproduces the scores seen during training.
+    state_dict, state_key = extract_state_dict(ckpt)
+    names = [k for k in state_dict if isinstance(k, str)] if isinstance(state_dict, dict) else []
+    if state_key == 'model_state' or any(k.startswith('pde_loss.') for k in names):
+        from_train_synthetic = True
+        logger.info('  Checkpoint written by tools/train_synthetic.py: BatchNorm epsilon left '
+                    'at the PyTorch default, as in that trainer.')
+    else:
+        from_train_synthetic = False
+        if state_key == 'model' or any(k.startswith('physics_loss.') for k in names):
+            logger.info(f'  Checkpoint written by train.py: BatchNorm epsilon set to bn_eps = '
+                        f'{config.bn_eps} from the config, as in that trainer.')
+        else:
+            logger.warning(f'  The checkpoint does not show which trainer wrote it; assuming '
+                           f'train.py (BatchNorm epsilon = {config.bn_eps} in the decoder, '
+                           f'PCAF and count-guided attention). tools/train_synthetic.py '
+                           f'uses the PyTorch default, which changes scores slightly.')
+
+    # A Stage 1 checkpoint of tools/train_synthetic.py holds the whole model, but only the
+    # PhysicsEncoder has been trained at that point.
+    if isinstance(ckpt, dict) and ckpt.get('stage') == 1:
+        message = ('This is a Stage 1 checkpoint: only the PhysicsEncoder is trained, the '
+                   'backbone, fusion and decoder are still at their initial values.')
+        if not args.allow_partial:
+            logger.error(message + ' Pass --allow-partial to evaluate anyway.')
+            sys.exit(1)
+        logger.warning(message + ' Continuing because --allow-partial is set.')
+
+    # The alpha/k ablations change the forward pass but no weight, so they cannot be read
+    # from the weights. train.py records them under 'settings'; otherwise the command
+    # line decides.
+    recorded = ckpt.get('settings') if isinstance(ckpt, dict) else None
+    for name in ('ablate_alpha', 'ablate_k'):
+        requested = bool(getattr(args, name))
+        if isinstance(recorded, dict) and name in recorded:
+            if requested and not recorded[name]:
+                logger.error(f'--{name} was given, but the checkpoint records that it was '
+                             f'trained without it.')
+                sys.exit(1)
+            config[name] = bool(recorded[name])
+            logger.info(f'  {name} = {config[name]} (recorded in the checkpoint)')
+        else:
+            config[name] = requested
+            logger.info(f'  {name} = {config[name]} (not recorded in the checkpoint; taken '
+                        f'from the command line)')
+
+    criterion = None if from_train_synthetic else nn.CrossEntropyLoss(
+        reduction='mean', ignore_index=config.background)
+    model = HiddenObjectsTask2(cfg=config, criterion=criterion)
+    model.to(device)
+    try:
+        load_weights(model, ckpt, allow_partial=args.allow_partial)
+    except RuntimeError as err:
+        logger.error(str(err))
+        sys.exit(1)
     logger.info('Checkpoint loaded.')
 
     model.eval()
@@ -188,6 +354,8 @@ def main():
     # Evaluation loop
     # -----------------------------------------------------------------------
     conf_mat     = np.zeros((config.num_classes, config.num_classes), dtype=np.int64)
+    n_labeled    = 0
+    n_correct    = 0
     s_scores     = []
     f_scores     = []
     pred_counts  = []
@@ -198,6 +366,15 @@ def main():
         pred_dir = osp.join(config.log_dir, 'preds')
         os.makedirs(pred_dir, exist_ok=True)
 
+    # The model's forward() returns only the segmentation logits at inference. The count
+    # estimate is the second output of the decoder, so it is read with a forward hook.
+    # This keeps evaluation on the model's own forward pass (temporal physics features,
+    # count-guided attention, PCAF, decoder) instead of a copy of it.
+    decoder_out = {}
+    hook = model.decoder.register_forward_hook(
+        lambda _module, _inputs, output: decoder_out.__setitem__('out', output)
+    )
+
     with torch.no_grad():
         for sample in tqdm(val_dataset, desc='Evaluating'):
             rgb       = sample['data'].unsqueeze(0).to(device)
@@ -206,17 +383,13 @@ def main():
             count_np  = int(sample['count_gt'].item())
             fn        = sample['fn']
 
+            if device.type == 'cuda':
+                torch.cuda.synchronize(device)   # finish queued GPU work before timing
             t0 = time.perf_counter()
-            seg_out, count_out, _, _ = model.decoder(
-                model.pcaf(
-                    model.physics_encoder(therm_seq, rgb)[2],
-                    list(reversed(model.backbone(
-                        rgb,
-                        therm_seq.mean(1, keepdim=True).expand(-1, 3, -1, -1)
-                    )))
-                ),
-                model.physics_encoder(therm_seq, rgb)[2],
-            )
+            seg_out   = model(rgb, therm_seq)
+            count_out = decoder_out['out'][1]
+            if device.type == 'cuda':
+                torch.cuda.synchronize(device)
             t1 = time.perf_counter()
             latencies.append((t1 - t0) * 1000)  # ms
 
@@ -231,8 +404,10 @@ def main():
                 ).squeeze().long().numpy()
 
             # Confusion matrix
-            h, info, correct = hist_info(config.num_classes, pred_cls, label_np)
-            conf_mat += h
+            h, labeled, correct = hist_info(config.num_classes, pred_cls, label_np)
+            conf_mat  += h
+            n_labeled += labeled
+            n_correct += correct
 
             # Binary fruit/background for saliency metrics
             gt_bin   = (label_np > 0).astype(np.float32)
@@ -249,13 +424,15 @@ def main():
                 vis = (pred_cls * 255 // max(config.num_classes - 1, 1)).astype(np.uint8)
                 cv2.imwrite(osp.join(pred_dir, fn + '_pred.png'), vis)
 
+    hook.remove()
+
     # -----------------------------------------------------------------------
     # Compute metrics
     # -----------------------------------------------------------------------
-    score_dict, class_iou = compute_score(conf_mat, config.num_classes)
-
-    mean_iou  = score_dict['mean_iou']
-    mean_acc  = score_dict['mean_accuracy']
+    # compute_score returns
+    # (iou, mean_IoU, mean_IoU_no_back, freq_IoU, mean_pixel_acc, pixel_acc);
+    # mean_pixel_acc is the mean per-class accuracy (mAcc).
+    class_iou, mean_iou, _, _, mean_acc, _ = compute_score(conf_mat, n_correct, n_labeled)
     mean_s    = np.mean(s_scores)
     mean_f    = np.mean(f_scores)
     count_err = count_mae(np.array(pred_counts), np.array(gt_counts))

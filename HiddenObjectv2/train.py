@@ -27,6 +27,9 @@ Usage:
     # Single GPU
     python train.py --dataset hiddenfruits --devices 0
 
+    # Resume from a checkpoint written by this script (always continues in Stage 2)
+    python train.py --devices 0 --continue logs/.../checkpoint/epoch-last.pth
+
     # Multi-GPU distributed
     python -m torch.distributed.launch --nproc_per_node=4 train.py \
         --dataset hiddenfruits --devices 0,1,2,3
@@ -57,7 +60,7 @@ from dataloader.thermal_sequence_dataset import (
 from engine.engine import Engine
 from engine.logger import get_logger
 from utils.lr_policy import WarmUpPolyLR
-from utils.pyt_utils import all_reduce_tensor, ensure_dir, parse_devices
+from utils.pyt_utils import all_reduce_tensor, ensure_dir, link_file, parse_devices
 from utils.metric import hist_info, compute_score
 
 try:
@@ -108,9 +111,11 @@ def evaluate(model, val_dataset, cfg, device):
     if conf_mat is None:
         return 0.0
 
-    score, class_iou = compute_score(conf_mat, cfg.num_classes)
-    mean_iou = score['mean_iou']
-    return mean_iou
+    # compute_score(hist, correct, labeled) returns
+    # (iou, mean_IoU, mean_IoU_no_back, freq_IoU, mean_pixel_acc, pixel_acc);
+    # only the confusion matrix is needed for mIoU.
+    mean_iou = compute_score(conf_mat, 0, 1)[1]
+    return float(mean_iou)
 
 
 # ---------------------------------------------------------------------------
@@ -129,6 +134,7 @@ with Engine(custom_parser=parser) as engine:
         config.log_dir        = config.log_dir + '_ablate_alpha'
         config.tb_dir         = osp.join(config.log_dir, 'tb')
         config.checkpoint_dir = osp.join(config.log_dir, 'checkpoint')
+        config.log_dir_link   = config.log_dir   # else the default log folder becomes a link to this one
         config.log_file       = osp.join(config.log_dir, f'log_ablate_alpha.log')
         logger.info('[Ablation] alpha_map will be held constant at alpha_min.')
     if args.ablate_k:
@@ -136,6 +142,7 @@ with Engine(custom_parser=parser) as engine:
         config.log_dir        = config.log_dir + '_ablate_k'
         config.tb_dir         = osp.join(config.log_dir, 'tb')
         config.checkpoint_dir = osp.join(config.log_dir, 'checkpoint')
+        config.log_dir_link   = config.log_dir   # else the default log folder becomes a link to this one
         config.log_file       = osp.join(config.log_dir, f'log_ablate_k.log')
         logger.info('[Ablation] k_map will be held constant at k_min.')
 
@@ -154,6 +161,21 @@ with Engine(custom_parser=parser) as engine:
         engine, config, num_frames=config.num_temporal_frames
     )
     _, val_dataset = get_val_loader(config, num_frames=config.num_temporal_frames)
+
+    # An epoch cannot draw more batches than the loader provides (it drops the last
+    # incomplete batch). config.niters_per_epoch is num_train_imgs // batch_size + 1,
+    # which is one more than a training set of exactly num_train_imgs samples yields.
+    batches_available = len(train_loader)
+    if batches_available == 0:
+        raise RuntimeError(
+            f'The training set at {config.train_source} has fewer samples than one batch '
+            f'(batch_size={config.batch_size}).')
+    if config.niters_per_epoch > batches_available:
+        logger.info(
+            f'niters_per_epoch: config asks for {config.niters_per_epoch} iterations, the '
+            f'training loader provides {batches_available} batches per epoch; using '
+            f'{batches_available}.')
+        config.niters_per_epoch = batches_available
 
     # -----------------------------------------------------------------------
     # TensorBoard
@@ -201,8 +223,12 @@ with Engine(custom_parser=parser) as engine:
     engine.register_state(
         dataloader=train_loader, model=model, optimizer=None
     )
-    if engine.continue_state_object:
-        engine.restore_checkpoint()
+
+    # Checkpoints are written during Stage 2 only, so --continue always resumes inside
+    # Stage 2: Stage 1 is skipped, and the checkpoint is restored further down, once the
+    # Stage 2 optimizer whose state it holds has been created.
+    resuming = bool(engine.continue_state_object)
+    stage1_epochs_to_run = 0 if resuming else config.stage1_epochs
 
     # -----------------------------------------------------------------------
     # Stage 1: Self-supervised physics pre-training
@@ -210,8 +236,11 @@ with Engine(custom_parser=parser) as engine:
 
     logger.info('=' * 60)
     logger.info('Stage 1: Self-supervised Physics Pre-Training')
-    logger.info(f'  Epochs: {config.stage1_epochs}')
-    logger.info(f'  Only PhysicsEncoder is trained (backbone frozen).')
+    if resuming:
+        logger.info(f'  Skipped: resuming from {engine.continue_state_object}')
+    else:
+        logger.info(f'  Epochs: {config.stage1_epochs}')
+        logger.info(f'  Only PhysicsEncoder is trained (backbone frozen).')
     logger.info('=' * 60)
 
     # Freeze backbone during Stage 1
@@ -242,7 +271,7 @@ with Engine(custom_parser=parser) as engine:
     best_mean_iou = 0.0
     best_epoch    = 0
 
-    for epoch in range(1, config.stage1_epochs + 1):
+    for epoch in range(1, stage1_epochs_to_run + 1):
         if engine.distributed:
             train_sampler.set_epoch(epoch)
 
@@ -287,7 +316,8 @@ with Engine(custom_parser=parser) as engine:
         if tb and ((engine.distributed and engine.local_rank == 0) or not engine.distributed):
             tb.add_scalar('stage1/pde_loss', sum_pde / config.niters_per_epoch, epoch)
 
-    logger.info('Stage 1 complete.')
+    if not resuming:
+        logger.info('Stage 1 complete.')
 
     # -----------------------------------------------------------------------
     # Stage 2: Joint fine-tuning
@@ -325,9 +355,55 @@ with Engine(custom_parser=parser) as engine:
 
     engine.register_state(dataloader=train_loader, model=model, optimizer=optimizer)
 
+    # The ablations change the forward pass but no weight, so a checkpoint cannot show
+    # them by itself: record them in every checkpoint.
+    ablation = {'ablate_alpha': bool(getattr(config, 'ablate_alpha', False)),
+                'ablate_k':     bool(getattr(config, 'ablate_k', False))}
+    engine.checkpoint_settings = ablation
+
+    # Resume: restore model and optimizer, continue with the epoch after the saved one.
+    start_epoch = 1
+    if resuming:
+        engine.restore_checkpoint()          # sets engine.state.epoch = saved epoch + 1
+        saved_epoch = engine.state.epoch - 1
+        if engine.restored_settings is None:
+            logger.warning(
+                'The checkpoint does not record whether it was trained with --ablate_alpha '
+                f'or --ablate_k. Continuing with the settings of this run: {ablation}.')
+        else:
+            differing = {k: v for k, v in ablation.items()
+                         if bool(engine.restored_settings.get(k, False)) != v}
+            if differing:
+                raise RuntimeError(
+                    f'{engine.continue_state_object} was trained with '
+                    f'{dict(engine.restored_settings)}, but this run has {ablation}. '
+                    f'Pass the same --ablate_alpha / --ablate_k flags as the original run.')
+        start_epoch = engine.state.epoch - config.stage1_epochs
+        if start_epoch < 2:
+            raise RuntimeError(
+                f'{engine.continue_state_object} was saved at epoch {saved_epoch}, but '
+                f'checkpoints are written in Stage 2 only, i.e. after epoch '
+                f'{config.stage1_epochs}. It does not belong to this configuration.')
+        logger.info(f'Resumed from epoch {saved_epoch}; continuing with Stage 2 epoch '
+                    f'{start_epoch}/{stage2_epochs}.')
+        if start_epoch > stage2_epochs:
+            logger.info('The checkpoint is from the last epoch: nothing left to train.')
+
+        # The best score is not stored in the checkpoint. Validate the restored model
+        # once so that later epochs are compared with it and not with zero.
+        if (not engine.distributed) or (engine.local_rank == 0):
+            model.eval()
+            best_mean_iou = evaluate(
+                model.module if engine.distributed else model,
+                val_dataset, config, device,
+            )
+            best_epoch = saved_epoch
+            logger.info(f'[Epoch {saved_epoch}] mIoU of the restored model = '
+                        f'{best_mean_iou:.4f}')
+
     model.train()
 
-    for epoch in range(1, stage2_epochs + 1):
+    for epoch in range(start_epoch, stage2_epochs + 1):
         global_epoch = config.stage1_epochs + epoch
 
         if engine.distributed:
@@ -437,6 +513,14 @@ with Engine(custom_parser=parser) as engine:
                     cur_ckpt = osp.join(config.checkpoint_dir, f'epoch-{global_epoch}.pth')
                     if osp.exists(cur_ckpt):
                         os.remove(cur_ckpt)
+                    # epoch-last.pth pointed at the file just removed: point it at the
+                    # checkpoint that is kept, so that it can be passed to --continue.
+                    last_link = osp.join(config.checkpoint_dir, 'epoch-last.pth')
+                    best_ckpt = osp.join(config.checkpoint_dir, f'epoch-{best_epoch}.pth')
+                    if osp.exists(best_ckpt):
+                        link_file(best_ckpt, last_link)
+                    elif osp.lexists(last_link):
+                        os.remove(last_link)
 
                 model.train()
 

@@ -32,6 +32,11 @@ class Engine(object):
         logger.info(
             "PyTorch Version {}".format(torch.__version__))
         self.state = State()
+        # Optional dict of run settings that change the forward pass without changing any
+        # weight (e.g. ablation flags). Saved under 'settings' and returned by
+        # restore_checkpoint() in self.restored_settings (None for older checkpoints).
+        self.checkpoint_settings = None
+        self.restored_settings = None
         self.devices = None
         self.distributed = False
 
@@ -104,6 +109,8 @@ class Engine(object):
         state_dict['optimizer'] = self.state.optimizer.state_dict()
         state_dict['epoch'] = self.state.epoch
         state_dict['iteration'] = self.state.iteration
+        if self.checkpoint_settings is not None:
+            state_dict['settings'] = dict(self.checkpoint_settings)
 
         t_iobegin = time.time()
         torch.save(state_dict, path)
@@ -133,18 +140,28 @@ class Engine(object):
 
 
     def restore_checkpoint(self):
+        if self.state.optimizer is None:
+            raise RuntimeError(
+                'restore_checkpoint() needs the optimizer whose state is restored: '
+                'pass it to register_state() before calling restore_checkpoint().')
         t_start = time.time()
-        if self.distributed:
-            # load the model on cpu first to avoid GPU RAM surge
-            # when loading a model checkpoint
-            # tmp = torch.load(self.continue_state_object,
-            #                  map_location=lambda storage, loc: storage.cuda(
-            #                      self.local_rank))
-            tmp = torch.load(self.continue_state_object, map_location=torch.device('cpu'))
-        else:
-            tmp = torch.load(self.continue_state_object)
+        # Load on the CPU first to avoid a GPU RAM surge; load_state_dict then copies
+        # the values to the devices of the model and of the optimizer's parameters.
+        tmp = torch.load(self.continue_state_object, map_location=torch.device('cpu'))
+        absent = [k for k in ('model', 'optimizer', 'epoch', 'iteration')
+                  if not isinstance(tmp, dict) or k not in tmp]
+        if absent:
+            raise RuntimeError(
+                f'{self.continue_state_object} cannot be resumed from: it has no '
+                f'{", ".join(absent)} entry. --continue needs a checkpoint written by this '
+                f'training script (train.py or v1_train.py).')
+        self.restored_settings = tmp.get('settings')
         t_ioend = time.time()
-        self.state.model = load_model(self.state.model, tmp['model'], is_restore=True)
+        # save_checkpoint() strips the 'module.' prefix, so add it back only when the
+        # registered model is wrapped (DataParallel / DistributedDataParallel).
+        wrapped = isinstance(self.state.model, (torch.nn.DataParallel,
+                                                torch.nn.parallel.DistributedDataParallel))
+        self.state.model = load_model(self.state.model, tmp['model'], is_restore=wrapped)
         self.state.optimizer.load_state_dict(tmp['optimizer'])
         self.state.epoch = tmp['epoch'] + 1
         self.state.iteration = tmp['iteration']
