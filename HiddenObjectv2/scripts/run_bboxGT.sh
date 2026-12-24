@@ -14,37 +14,47 @@
 # All experiments use --batch-size 2 (B=4 at 373×548 causes VRAM OOM SIGKILL).
 # Physics pretrain checkpoints reused as-is (PDE loss is self-supervised).
 #
-# All experiments sequential on GPU 0.
+# All experiments sequential on GPU_A.
 # Results saved to logs/kfuji_*_bboxGT/
-# Master log: logs_bboxGT_master.txt
+# Master log: logs/console/bboxGT_master.log
 #
-# Usage (from Code/HiddenObjectv2/):
-#   tmux new-session -d -s bboxGT "bash run_bboxGT.sh >> logs_bboxGT_master.txt 2>&1"
+# Usage (from the code root, HiddenObjectv2/):
+#   mkdir -p logs/console
+#   tmux new-session -d -s bboxGT "bash scripts/run_bboxGT.sh >> logs/console/bboxGT_master.log 2>&1"
+# Environment: PYTHON, GPU_A, SKIP_PREFLIGHT.
 
-OURS_V2_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$OURS_V2_DIR"
+source "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
 
 echo "============================================================"
 echo "  run_bboxGT.sh — starting $(date)"
-echo "  GPU 0 free: $(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -i 0) MiB"
+echo "  GPU $GPU_A free: $(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -i "$GPU_A") MiB"
 echo "============================================================"
+
+# Inputs
+require_path datasets/KFuji_HiddenFruits_BBox \
+    "Build it with: python tools/prepare_kfuji.py --kfuji-dir '<KFuji>/preprocessed data' --out-dir datasets/KFuji_HiddenFruits_BBox --mask-type box"
+require_path logs/physics_pretrain_combined/physics_encoder.pth "$HINT_PRETRAIN_COMBINED"
+require_path logs/physics_pretrain_flir_combined/physics_encoder.pth "$HINT_PRETRAIN_FLIR_COMBINED"
+require_path pretrained/vmamba/vssmtiny_dp01_ckpt_epoch_292.pth \
+    "ImageNet VMamba-Tiny weights. Without this file the backbone is randomly initialised."
+preflight_done
 
 run_exp() {
     local label="$1"; shift
     local logfile="$1"; shift
     echo ">>> [$label] starting at $(date)"
-    conda run -n hiddenfruit --no-capture-output "$@" 2>&1 | tee "$logfile"
+    "$@" 2>&1 | tee "$logfile"
     local rc=${PIPESTATUS[0]}
     echo ">>> [$label] finished (rc=$rc) at $(date)"
     return $rc
 }
 
-export CUDA_VISIBLE_DEVICES=0
+export CUDA_VISIBLE_DEVICES="$GPU_A"
 
 V5_RC=0; V6_RC=0; AA_RC=0; AK_RC=0
 
 run_exp "v5 VMamba bboxGT 373x548" "logs_kfuji_vmamba_v5_bboxGT.txt" \
-    python tools/train_synthetic.py \
+    "$PY" tools/train_synthetic.py \
         --data-dir datasets/KFuji_HiddenFruits_BBox \
         --backbone vmamba_tiny \
         --stage2-only logs/physics_pretrain_combined/physics_encoder.pth \
@@ -54,7 +64,7 @@ run_exp "v5 VMamba bboxGT 373x548" "logs_kfuji_vmamba_v5_bboxGT.txt" \
     || V5_RC=$?
 
 run_exp "v6 Temporal PCAF bboxGT 373x548" "logs_kfuji_vmamba_v6_bboxGT.txt" \
-    python tools/train_synthetic.py \
+    "$PY" tools/train_synthetic.py \
         --data-dir datasets/KFuji_HiddenFruits_BBox \
         --backbone vmamba_tiny \
         --stage2-only logs/physics_pretrain_flir_combined/physics_encoder.pth \
@@ -65,7 +75,7 @@ run_exp "v6 Temporal PCAF bboxGT 373x548" "logs_kfuji_vmamba_v6_bboxGT.txt" \
     || V6_RC=$?
 
 run_exp "ablate-alpha bboxGT 373x548" "logs_kfuji_ablate_alpha_bboxGT.txt" \
-    python tools/train_synthetic.py \
+    "$PY" tools/train_synthetic.py \
         --data-dir datasets/KFuji_HiddenFruits_BBox \
         --backbone vmamba_tiny \
         --stage2-only logs/physics_pretrain_flir_combined/physics_encoder.pth \
@@ -76,7 +86,7 @@ run_exp "ablate-alpha bboxGT 373x548" "logs_kfuji_ablate_alpha_bboxGT.txt" \
     || AA_RC=$?
 
 run_exp "ablate-k bboxGT 373x548" "logs_kfuji_ablate_k_bboxGT.txt" \
-    python tools/train_synthetic.py \
+    "$PY" tools/train_synthetic.py \
         --data-dir datasets/KFuji_HiddenFruits_BBox \
         --backbone vmamba_tiny \
         --stage2-only logs/physics_pretrain_flir_combined/physics_encoder.pth \

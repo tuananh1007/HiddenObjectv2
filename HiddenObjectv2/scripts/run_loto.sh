@@ -14,39 +14,48 @@
 # Also runs the trivial cooling-rate baseline on each fold's test set for
 # direct comparison.
 #
-# All experiments sequential on GPU 0.
+# All experiments sequential on GPU_A.
 # Results saved to logs/loto_fold_BD{04,11,12}/
-# Master log: logs_loto_master.txt
+# Master log: logs/console/loto_master.log
 #
-# Usage (from Code/HiddenObjectv2/):
-#   tmux new-session -d -s loto "bash run_loto.sh >> logs_loto_master.txt 2>&1"
+# Usage (from the code root, HiddenObjectv2/):
+#   mkdir -p logs/console
+#   tmux new-session -d -s loto "bash scripts/run_loto.sh >> logs/console/loto_master.log 2>&1"
+# Environment: PYTHON, GPU_A, SKIP_PREFLIGHT.
 
-OURS_V2_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$OURS_V2_DIR"
+source "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
 
 echo "============================================================"
 echo "  run_loto.sh — Leave-One-Tree-Out CV starting $(date)"
-echo "  GPU 0 free: $(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -i 0) MiB"
+echo "  GPU $GPU_A free: $(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -i "$GPU_A") MiB"
 echo "============================================================"
 
 run_exp() {
     local label="$1"; shift
     local logfile="$1"; shift
     echo ">>> [$label] starting at $(date)"
-    conda run -n hiddenfruit --no-capture-output "$@" 2>&1 | tee "$logfile"
+    "$@" 2>&1 | tee "$logfile"
     local rc=${PIPESTATUS[0]}
     echo ">>> [$label] finished (rc=$rc) at $(date)"
     return $rc
 }
 
-export CUDA_VISIBLE_DEVICES=0
+export CUDA_VISIBLE_DEVICES="$GPU_A"
 
 DATA_DIR="datasets/KFuji_HiddenFruits"
 PRETRAIN_CKPT="logs/physics_pretrain_flir_combined/physics_encoder.pth"
 TREES=(BD04 BD11 BD12)
 
+# Inputs
+require_path datasets/KFuji_HiddenFruits \
+    "'True GT' variant. The release does not record how it was built: tools/prepare_kfuji.py offers only box and ellipse masks."
+require_path "$PRETRAIN_CKPT" "$HINT_PRETRAIN_FLIR_COMBINED"
+require_path pretrained/vmamba/vssmtiny_dp01_ckpt_epoch_292.pth \
+    "ImageNet VMamba-Tiny weights. Without this file the backbone is randomly initialised."
+preflight_done
+
 # ── Generate LOTO splits (idempotent) ──
-python tools/make_loto_splits.py --data-dir "$DATA_DIR"
+"$PY" tools/make_loto_splits.py --data-dir "$DATA_DIR"
 
 # ── Train on each fold ──
 OVERALL_RC=0
@@ -54,7 +63,7 @@ declare -A FOLD_RC
 for tree in "${TREES[@]}"; do
     FOLD_RC[$tree]=0
     run_exp "LOTO fold $tree (v6 PCAF)" "logs_loto_fold_${tree}.txt" \
-        python tools/train_synthetic.py \
+        "$PY" tools/train_synthetic.py \
             --data-dir "$DATA_DIR" \
             --train-file "$DATA_DIR/splits_loto/fold_${tree}/train.txt" \
             --test-file  "$DATA_DIR/splits_loto/fold_${tree}/test.txt" \
@@ -75,8 +84,7 @@ echo "============================================================"
 for tree in "${TREES[@]}"; do
     echo ""
     echo "--- Trivial baseline: fold $tree (held-out test) ---"
-    conda run -n hiddenfruit --no-capture-output \
-        python tools/eval_trivial_baseline.py \
+    "$PY" tools/eval_trivial_baseline.py \
             --data-dir "$DATA_DIR" \
             --split test \
             --test-file "$DATA_DIR/splits_loto/fold_${tree}/test.txt" \

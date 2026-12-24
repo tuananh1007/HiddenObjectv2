@@ -3,14 +3,19 @@
 # Compares:
 #   C1: No pretraining (random PhysicsEncoder init)
 #   C2: FLIR ADAS v2 pretrain  (generic real-world LWIR)
-#   C3: CitrusFarm pretrain    (domain-matched citrus LWIR) — already done seeds 42/43/44
+#   C3: CitrusFarm pretrain    (domain-matched citrus LWIR); trained for seeds 42/43/44
+#       by scripts/run_phase0_real_seeds.sh, not here
 # Seeds: 42, 43, 44 for C1 and C2 (3 seeds each for mean±std).
-# Runs: C1-s42 + C2-s42 in parallel, then s43, then s44.
+# Runs: C1-s42 (GPU_A) + C2-s42 (GPU_B) in parallel, then s43, then s44.
+# With GPU_B equal to GPU_A the runs go one after the other.
+#
+# Usage (from the code root, HiddenObjectv2/):
+#   bash scripts/run_phase3_pretrain_ablation.sh
+#   Environment variables: PYTHON, GPU_A, GPU_B, SKIP_PREFLIGHT (see scripts/_common.sh).
 
 set -euo pipefail
-cd "$(dirname "$0")"
+source "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
 
-PY=/home/andy/miniconda3/envs/hiddenfruit/bin/python3
 TRAIN=tools/train_synthetic.py
 DATA=datasets/HiddenFruits_Real
 FLIR_PRETRAIN=logs/physics_pretrain_flir_combined/physics_encoder.pth
@@ -26,6 +31,11 @@ BASE_ARGS="--backbone vmamba_tiny
     --ckpt-every 10
     --data-dir $DATA"
 
+require_path "$DATA" "$HINT_DATASET"
+require_path "$FLIR_PRETRAIN" "$HINT_PRETRAIN_FLIR_COMBINED"
+require_path "$VMAMBA_WEIGHTS" "$HINT_VMAMBA_WEIGHTS"
+preflight_done
+
 echo "========================================================"
 echo "Phase 3: Pretraining Ablation on HiddenFruits_Real"
 echo "$(date)"
@@ -36,29 +46,23 @@ for SEED in 42 43 44; do
     echo "=== Seed $SEED ==="
 
     # C1: No pretrain (random init — omit --stage2-only)
-    echo "  C1: No pretrain, seed $SEED  (GPU 0)"
+    echo "  C1: No pretrain, seed $SEED  (GPU $GPU_A)"
     rm -rf "logs/hiddenfruit_real_nopretrain_seed${SEED}"
-    CUDA_VISIBLE_DEVICES=0 nohup $PY $TRAIN \
+    run_bg "$GPU_A" "logs/console/hiddenfruit_nopretrain_s${SEED}.log" "$PY" $TRAIN \
         $BASE_ARGS \
         --seed $SEED \
-        --log-dir "logs/hiddenfruit_real_nopretrain_seed${SEED}" \
-        > "/tmp/hiddenfruit_nopretrain_s${SEED}.log" 2>&1 &
-    PID_C1=$!
-    echo "  C1 PID: $PID_C1"
+        --log-dir "logs/hiddenfruit_real_nopretrain_seed${SEED}"
 
     # C2: FLIR ADAS pretrain
-    echo "  C2: FLIR pretrain, seed $SEED  (GPU 1)"
+    echo "  C2: FLIR pretrain, seed $SEED  (GPU $GPU_B)"
     rm -rf "logs/hiddenfruit_real_flirpretrain_seed${SEED}"
-    CUDA_VISIBLE_DEVICES=1 nohup $PY $TRAIN \
+    run_bg "$GPU_B" "logs/console/hiddenfruit_flirpretrain_s${SEED}.log" "$PY" $TRAIN \
         $BASE_ARGS \
         --stage2-only $FLIR_PRETRAIN \
         --seed $SEED \
-        --log-dir "logs/hiddenfruit_real_flirpretrain_seed${SEED}" \
-        > "/tmp/hiddenfruit_flirpretrain_s${SEED}.log" 2>&1 &
-    PID_C2=$!
-    echo "  C2 PID: $PID_C2"
+        --log-dir "logs/hiddenfruit_real_flirpretrain_seed${SEED}"
 
-    wait $PID_C1 $PID_C2
+    wait_bg
     echo "  Seed $SEED done."
 done
 

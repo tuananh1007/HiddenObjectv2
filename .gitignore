@@ -1,1 +1,15 @@
 *.pyc
+__pycache__/
+
+# Outputs of training, evaluation and export
+HiddenObjectv2/logs/
+HiddenObjectv2/logs_*.txt
+HiddenObjectv2/log_final/
+HiddenObjectv2/export/
+HiddenObjectv2/trt_engines/
+
+# Data and downloaded weights
+HiddenObjectv2/datasets/
+HiddenObjectv2/datasets_hr/
+HiddenObjectv2/datasets_v1/
+HiddenObjectv2/pretrained/

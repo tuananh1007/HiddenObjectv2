@@ -8,16 +8,18 @@
 # Synthetic LC: ~1.8 s/epoch × 30 epochs (fast, stub-like)
 # KFuji LC: ~232 s/epoch × 30 epochs ≈ 2 hours each
 #
-# Usage (from Code/HiddenObjectv2/):
-#   bash run_ijcv_multiseed_lowcontrast.sh
-#   bash run_ijcv_multiseed_lowcontrast.sh synthetic   # synthetic only
-#   bash run_ijcv_multiseed_lowcontrast.sh kfuji       # kfuji only
+# Usage (from the code root, HiddenObjectv2/):
+#   bash scripts/run_ijcv_multiseed_lowcontrast.sh
+#   bash scripts/run_ijcv_multiseed_lowcontrast.sh synthetic   # synthetic only
+#   bash scripts/run_ijcv_multiseed_lowcontrast.sh kfuji       # kfuji only
+#
+# Environment: PYTHON, SKIP_PREFLIGHT, CUDA_VISIBLE_DEVICES (default 0). This script runs one
+# job at a time, so GPU_A and GPU_B do not apply.
 # ─────────────────────────────────────────────────────────────────────
 
 set -e
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
+source "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
 
 DATASET="${1:-all}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
@@ -37,6 +39,20 @@ COMMON_ARGS=(
     --ckpt-every 10
 )
 
+VMAMBA_HINT="ImageNet VMamba-Tiny weights. Without this file the backbone is randomly initialised. See the official VMamba repository."
+
+require_path logs/physics_pretrain_flir_combined/physics_encoder.pth "$HINT_PRETRAIN_FLIR_COMBINED"
+require_path pretrained/vmamba/vssmtiny_dp01_ckpt_epoch_292.pth "$VMAMBA_HINT"
+case "$DATASET" in
+    synthetic|all) require_path datasets/HiddenFruits_LowContrast \
+        "Build it with: python tools/generate_synthetic_data.py --out-dir datasets/HiddenFruits_LowContrast --mode low_contrast --frames 8" ;;
+esac
+case "$DATASET" in
+    kfuji|all) require_path datasets/KFuji_HiddenFruits_LowContrast \
+        "Build it with: python tools/rescale_thermal_contrast.py --src datasets/KFuji_HiddenFruits --dst datasets/KFuji_HiddenFruits_LowContrast --scale 0.2 --noise-std 0.10 --seed 42" ;;
+esac
+preflight_done
+
 echo "============================================================"
 echo "  IJCV Multi-Seed Low-Contrast Training"
 echo "  Seeds: ${SEEDS[*]}"
@@ -49,7 +65,7 @@ run_exp() {
     local logfile="$1"; shift
     echo ""
     echo ">>> [$label] starting at $(date)"
-    conda run -n hiddenfruit --no-capture-output "$@" 2>&1 | tee "$logfile"
+    "$@" 2>&1 | tee "$logfile"
     local rc=${PIPESTATUS[0]}
     echo ">>> [$label] finished (rc=$rc) at $(date)"
     return $rc
@@ -59,7 +75,7 @@ run_exp() {
 run_synthetic() {
     for seed in "${SEEDS[@]}"; do
         run_exp "Synthetic-LC seed=$seed" "logs_multiseed_synth_lc_s${seed}.txt" \
-            python tools/train_synthetic.py \
+            "$PY" tools/train_synthetic.py \
                 "${COMMON_ARGS[@]}" \
                 --data-dir datasets/HiddenFruits_LowContrast \
                 --num-frames 8 \
@@ -73,7 +89,7 @@ run_synthetic() {
 run_kfuji() {
     for seed in "${SEEDS[@]}"; do
         run_exp "KFuji-LC seed=$seed" "logs_multiseed_kfuji_lc_s${seed}.txt" \
-            python tools/train_synthetic.py \
+            "$PY" tools/train_synthetic.py \
                 "${COMMON_ARGS[@]}" \
                 --data-dir datasets/KFuji_HiddenFruits_LowContrast \
                 --num-frames 4 \

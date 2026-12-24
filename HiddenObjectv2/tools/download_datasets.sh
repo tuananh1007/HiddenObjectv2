@@ -12,10 +12,13 @@
 #    License: CC BY-NC-ND 4.0.  Requires form submission at flir.com.
 #    This script prints manual download instructions for FLIR.
 #
-#  Usage:
-#    ./tools/download_datasets.sh --out-dir datasets/  [--llvip] [--flir]
+#  Usage (from the code root, HiddenObjectv2/, with the hiddenobjectv2 environment active):
+#    bash tools/download_datasets.sh --out-dir datasets/ [--llvip] [--flir] [--all]
+#  PYTHON sets the interpreter (default: `python` of the active environment).
 # =============================================================================
 set -euo pipefail
+
+PY="${PYTHON:-python}"
 
 OUT_DIR="datasets"
 DO_LLVIP=0
@@ -61,8 +64,8 @@ if [[ $DO_LLVIP -eq 1 ]]; then
         # or the GitHub release asset.
         # Primary mirror: Hugging Face datasets (no login, no LFS quota issues)
         echo "  Attempting download from Hugging Face Hub..."
-        if command -v python3 &>/dev/null; then
-            python3 - <<'PYEOF'
+        if command -v "$PY" &>/dev/null; then
+            "$PY" - <<'PYEOF'
 import subprocess, sys, os, zipfile
 
 # Download LLVIP.zip (~3.7 GB) from Hugging Face datasets
@@ -89,6 +92,7 @@ except Exception as e:
 
 # Fallback: direct wget
 print("  Trying direct wget fallback...")
+os.makedirs("LLVIP_tmp", exist_ok=True)
 url = "https://huggingface.co/datasets/jsonhash/LLVIP/resolve/main/LLVIP.zip"
 subprocess.run(["wget", "-q", "--show-progress", "-O", "LLVIP_tmp/LLVIP.zip", url], check=True)
 print("  Extracting...")
@@ -99,7 +103,7 @@ shutil.rmtree("LLVIP_tmp", ignore_errors=True)
 print("  LLVIP extracted successfully.")
 PYEOF
         else
-            echo "  ERROR: python3 not found. Install Python 3 and try again."
+            echo "  ERROR: $PY not found. Activate the hiddenobjectv2 environment or set PYTHON."
             exit 1
         fi
     fi
@@ -117,8 +121,7 @@ PYEOF
     fi
 
     echo ""
-    echo "  Pretrain with LLVIP:"
-    echo "    cd Code/HiddenObjectv2"
+    echo "  Pretrain with LLVIP (run from the code root, HiddenObjectv2/):"
     echo "    python tools/pretrain_physics_unlabeled.py \\"
     echo "        --data-dir datasets/LLVIP \\"
     echo "        --dataset-format llvip \\"
@@ -141,8 +144,8 @@ if [[ $DO_FLIR -eq 1 ]]; then
     echo "  Automated download is not possible."
     echo ""
     echo "  Steps:"
-    echo "    1. Go to: https://www.flir.com/oem/adas/adas-dataset-form/"
-    echo "    2. Fill out the form (name, institution, use case)"
+    echo "    1. Go to: https://adas-dataset-v2.flirconservator.com/"
+    echo "    2. Follow the steps on that page to get access"
     echo "    3. Download 'FLIR_ADAS_v2.zip' (~5.2 GB)"
     echo "    4. Extract to: $(pwd)/FLIR_ADAS_v2/"
     echo ""
@@ -157,11 +160,7 @@ if [[ $DO_FLIR -eq 1 ]]; then
     echo "      images_rgb_val/"
     echo "        data/"
     echo ""
-    echo "  Alternative: FLIR Free Dataset (smaller, no form required):"
-    echo "    https://www.flir.com/oem/adas/adas-dataset-form/"
-    echo "    Search for 'FLIR Thermal Dataset for Algorithm Training'"
-    echo ""
-    echo "  Pretrain with FLIR ADAS v2 (after manual download):"
+    echo "  Pretrain with FLIR ADAS v2 (after manual download, from the code root, HiddenObjectv2/):"
     echo "    python tools/pretrain_physics_unlabeled.py \\"
     echo "        --data-dir datasets/FLIR_ADAS_v2 \\"
     echo "        --dataset-format flir \\"
@@ -177,7 +176,13 @@ fi
 echo ""
 echo "============================================================"
 echo "  Combined Corpus Pretraining (after datasets are ready)"
+echo "  Run from the code root, HiddenObjectv2/"
 echo "============================================================"
+echo ""
+echo "  # The corpora have different image sizes, so a crop is required: without"
+echo "  # --crop-h/--crop-w a mixed batch cannot be stacked. 256x256 is the crop that"
+echo "  # tools/pretrain_physics_flir_combined.sh uses; the crop used for the released"
+echo "  # checkpoints is not recorded."
 echo ""
 echo "  # Option A: KFuji + LLVIP only (FLIR not yet downloaded)"
 echo "  python tools/pretrain_physics_unlabeled.py \\"
@@ -186,15 +191,17 @@ echo "      --dataset-format llvip \\"
 echo "      --extra-dirs datasets/KFuji_HiddenFruits_Ellipse \\"
 echo "      --epochs 50 \\"
 echo "      --batch-size 4 \\"
+echo "      --crop-h 256 --crop-w 256 \\"
 echo "      --out-ckpt logs/physics_pretrain_combined/physics_encoder.pth"
 echo ""
 echo "  # Option B: KFuji + LLVIP + FLIR ADAS"
 echo "  python tools/pretrain_physics_unlabeled.py \\"
 echo "      --data-dir datasets/LLVIP \\"
 echo "      --dataset-format llvip \\"
-echo "      --extra-dirs datasets/FLIR_ADAS_v2,datasets/KFuji_HiddenFruits_Ellipse \\"
+echo "      --extra-dirs datasets/FLIR_ADAS_v2/images_thermal_train/data,datasets/KFuji_HiddenFruits_Ellipse \\"
 echo "      --epochs 50 \\"
 echo "      --batch-size 4 \\"
+echo "      --crop-h 256 --crop-w 256 \\"
 echo "      --out-ckpt logs/physics_pretrain_combined/physics_encoder.pth"
 echo ""
 echo "  # v5 fine-tuning from combined pretrain:"

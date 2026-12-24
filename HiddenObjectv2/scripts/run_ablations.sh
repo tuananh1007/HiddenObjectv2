@@ -11,15 +11,15 @@
 #   logs/kfuji_ablate_alpha/
 #   logs/kfuji_ablate_k/
 #
-# Usage:
-#   bash run_ablations.sh              # run both sequentially
-#   bash run_ablations.sh alpha        # run only ablate-alpha
-#   bash run_ablations.sh k            # run only ablate-k
+# Usage (from the code root, HiddenObjectv2/):
+#   bash scripts/run_ablations.sh          # run both sequentially
+#   bash scripts/run_ablations.sh alpha    # run only ablate-alpha
+#   bash scripts/run_ablations.sh k        # run only ablate-k
+# Environment: PYTHON, SKIP_PREFLIGHT, CUDA_VISIBLE_DEVICES.
 
 set -e
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
+source "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
 
 ABLATION="${1:-both}"
 
@@ -37,6 +37,14 @@ COMMON_ARGS=(
     --val-every 5
 )
 
+# Inputs
+require_path datasets/KFuji_HiddenFruits_Ellipse \
+    "Build it with: python tools/prepare_kfuji.py --kfuji-dir '<KFuji>/preprocessed data' --out-dir datasets/KFuji_HiddenFruits_Ellipse --mask-type ellipse"
+require_path logs/physics_pretrain_flir_combined/physics_encoder.pth "$HINT_PRETRAIN_FLIR_COMBINED"
+require_path pretrained/vmamba/vssmtiny_dp01_ckpt_epoch_292.pth \
+    "ImageNet VMamba-Tiny weights. Without this file the backbone is randomly initialised."
+preflight_done
+
 echo "============================================================"
 echo " HiddenObject PhysicsEncoder Ablation Studies"
 echo " Dataset: KFuji_HiddenFruits_Ellipse"
@@ -49,7 +57,7 @@ run_ablate_alpha() {
     echo "------------------------------------------------------------"
     echo " Ablation 1/2: Disable alpha  (alpha_map = alpha_min const)"
     echo "------------------------------------------------------------"
-    conda run -n hiddenfruit python tools/train_synthetic.py \
+    "$PY" tools/train_synthetic.py \
         "${COMMON_ARGS[@]}" \
         --ablate-alpha \
         --log-dir logs/kfuji_ablate_alpha \
@@ -62,7 +70,7 @@ run_ablate_k() {
     echo "------------------------------------------------------------"
     echo " Ablation 2/2: Disable k      (k_map = k_min constant)"
     echo "------------------------------------------------------------"
-    conda run -n hiddenfruit python tools/train_synthetic.py \
+    "$PY" tools/train_synthetic.py \
         "${COMMON_ARGS[@]}" \
         --ablate-k \
         --log-dir logs/kfuji_ablate_k \

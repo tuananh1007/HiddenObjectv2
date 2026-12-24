@@ -8,14 +8,17 @@
 #    - onnxruntime-gpu  (optional, for ONNX Runtime baseline)
 #    - ONNX model exported on dev machine with export_edge.py --onnx-h 192 --onnx-w 256
 #
-#  Usage:
-#    scp export/stub_v4_seed/model.onnx jetson:/home/user/kfuji/
+#  Usage (copy the model from the code root, HiddenObjectv2/; run the script on the Jetson):
 #    scp export/stub_v4_seed/model.onnx jetson:/home/user/kfuji/
 #    ssh jetson
 #    chmod +x jetson_deploy.sh
 #    ./jetson_deploy.sh --model /home/user/kfuji/model.onnx --backbone stub
+#  INT8 calibration (--calib-dir) also needs jetson_calibrate.py in the same folder.
+#  PYTHON sets the interpreter (default: python3, the name JetPack installs).
 # =============================================================================
 set -euo pipefail
+
+PY="${PYTHON:-python3}"
 
 # --------------------------------------------------------------------------
 # Defaults
@@ -115,9 +118,9 @@ echo "--- Step 3: INT8 engine ---"
 if [[ -n "$CALIB_DIR" && -d "$CALIB_DIR" ]]; then
     echo "  Calibration dir: $CALIB_DIR"
     # Build calibration cache using Python helper (see jetson_calibrate.py)
-    python3 "$(dirname "$0")/jetson_calibrate.py" \
+    "$PY" "$(dirname "$0")/jetson_calibrate.py" \
         --onnx "$ONNX_PATH" \
-        --calib-dir "$CALIB_DIR" \
+        --data-dir "$CALIB_DIR" \
         --img-h "$IMG_H" --img-w "$IMG_W" \
         --num-frames "$NUM_FRAMES" \
         --out-cache "${OUT_DIR}/calib.cache"
@@ -156,9 +159,10 @@ extract_latency() {
     local label="$2"
     # trtexec prints: "mean = X.XXX ms" in its throughput summary
     local mean_ms
-    mean_ms=$(grep -oP 'mean = \K[\d.]+' "$logfile" | tail -1)
+    mean_ms=$(grep -oP 'mean = \K[\d.]+' "$logfile" | tail -1 || true)
     local p99_ms
-    p99_ms=$(grep -oP '99% = \K[\d.]+' "$logfile" | tail -1)
+    # Matches both "99% = X" and "percentile(99%) = X"; a missing value prints N/A.
+    p99_ms=$(grep -oP '99%\)? = \K[\d.]+' "$logfile" | tail -1 || true)
     echo "  ${label}: mean=${mean_ms:-N/A} ms  p99=${p99_ms:-N/A} ms"
 }
 
@@ -187,7 +191,7 @@ fi
 # --------------------------------------------------------------------------
 echo ""
 echo "--- Step 6: Python runtime inference check ---"
-python3 - <<PYEOF
+"$PY" - <<PYEOF
 import tensorrt as trt
 import numpy as np
 import time

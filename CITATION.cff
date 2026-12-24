@@ -4,7 +4,7 @@ type: software
 title: "HiddenObject: Physics-Regularized Latent Representations for Hidden Object Inference from Thermal Dynamics"
 version: "1.0.0"
 date-released: "2026"
-url: "https://github.com/YOUR_ORG/HiddenObject-PhysicsGuided"
+url: "https://github.com/StructuresComp/HiddenObjectv2"
 license: MIT
 
 authors:

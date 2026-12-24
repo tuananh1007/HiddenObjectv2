@@ -9,47 +9,57 @@
 # Physics pretrain checkpoints are reused as-is (PDE loss is self-supervised;
 # no segmentation labels are used during pretraining).
 #
-# Parallelism:
-#   Round 1 (parallel): v5 on GPU 0,  v6 on GPU 1
-#   Round 2 (parallel): ablate-α on GPU 0,  ablate-k on GPU 1
+# All experiments run one after the other on GPU_A.
+#
+# The release does not record how datasets/KFuji_HiddenFruits was built:
+# tools/prepare_kfuji.py offers only box and ellipse masks.
 #
 # Results saved to logs/kfuji_*_trueGT/
-# Master log: logs_trueGT_master.txt
+# Master log: logs/console/trueGT_master.log
 #
-# Usage (from Code/HiddenObjectv2/):
-#   bash run_trueGT.sh
+# Usage (from the code root, HiddenObjectv2/):
+#   mkdir -p logs/console
+#   bash scripts/run_trueGT.sh > logs/console/trueGT_master.log 2>&1
+# Environment: PYTHON, GPU_A, GPU_B (only for the free-memory line), SKIP_PREFLIGHT.
 
-OURS_V2_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$OURS_V2_DIR"
+source "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
 
 echo "============================================================"
 echo "  run_trueGT.sh — starting $(date)"
-echo "  GPU 0 free: $(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -i 0) MiB"
-echo "  GPU 1 free: $(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -i 1) MiB"
+echo "  GPU $GPU_A free: $(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -i "$GPU_A") MiB"
+echo "  GPU $GPU_B free: $(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -i "$GPU_B") MiB"
 echo "============================================================"
+
+# Inputs
+require_path datasets/KFuji_HiddenFruits \
+    "'True GT' variant. The release does not record how it was built: tools/prepare_kfuji.py offers only box and ellipse masks."
+require_path logs/physics_pretrain_combined/physics_encoder.pth "$HINT_PRETRAIN_COMBINED"
+require_path logs/physics_pretrain_flir_combined/physics_encoder.pth "$HINT_PRETRAIN_FLIR_COMBINED"
+require_path pretrained/vmamba/vssmtiny_dp01_ckpt_epoch_292.pth \
+    "ImageNet VMamba-Tiny weights. Without this file the backbone is randomly initialised."
+preflight_done
 
 run_exp() {
     local label="$1"; shift
     local logfile="$1"; shift
     echo ">>> [$label] starting at $(date)"
-    conda run -n hiddenfruit --no-capture-output "$@" 2>&1 | tee "$logfile"
+    "$@" 2>&1 | tee "$logfile"
     local rc=${PIPESTATUS[0]}
     echo ">>> [$label] finished (rc=$rc) at $(date)"
     return $rc
 }
 
-# ── All experiments sequential on GPU 0 ──────────────────────────────────────
+# ── All experiments sequential on GPU_A ──────────────────────────────────────
 # Sequential avoids session-kill SIGKILL that terminated the parallel attempt.
-# GPU 0 is used exclusively; GPU 1 left free.
 # All experiments use --batch-size 2 to avoid VRAM OOM SIGKILL at 373×548
 # (B=4 uses ~46 GiB which is too close to the 49 GiB limit; B=2 uses ~24 GiB).
 
-export CUDA_VISIBLE_DEVICES=0
+export CUDA_VISIBLE_DEVICES="$GPU_A"
 
 V5_RC=0; V6_RC=0; AA_RC=0; AK_RC=0
 
 run_exp "v5 VMamba trueGT 373x548" "logs_kfuji_vmamba_v5_trueGT.txt" \
-    python tools/train_synthetic.py \
+    "$PY" tools/train_synthetic.py \
         --data-dir datasets/KFuji_HiddenFruits \
         --backbone vmamba_tiny \
         --stage2-only logs/physics_pretrain_combined/physics_encoder.pth \
@@ -59,7 +69,7 @@ run_exp "v5 VMamba trueGT 373x548" "logs_kfuji_vmamba_v5_trueGT.txt" \
     || V5_RC=$?
 
 run_exp "v6 Temporal PCAF trueGT 373x548" "logs_kfuji_vmamba_v6_trueGT.txt" \
-    python tools/train_synthetic.py \
+    "$PY" tools/train_synthetic.py \
         --data-dir datasets/KFuji_HiddenFruits \
         --backbone vmamba_tiny \
         --stage2-only logs/physics_pretrain_flir_combined/physics_encoder.pth \
@@ -70,7 +80,7 @@ run_exp "v6 Temporal PCAF trueGT 373x548" "logs_kfuji_vmamba_v6_trueGT.txt" \
     || V6_RC=$?
 
 run_exp "ablate-alpha trueGT 373x548" "logs_kfuji_ablate_alpha_trueGT.txt" \
-    python tools/train_synthetic.py \
+    "$PY" tools/train_synthetic.py \
         --data-dir datasets/KFuji_HiddenFruits \
         --backbone vmamba_tiny \
         --stage2-only logs/physics_pretrain_flir_combined/physics_encoder.pth \
@@ -81,7 +91,7 @@ run_exp "ablate-alpha trueGT 373x548" "logs_kfuji_ablate_alpha_trueGT.txt" \
     || AA_RC=$?
 
 run_exp "ablate-k trueGT 373x548" "logs_kfuji_ablate_k_trueGT.txt" \
-    python tools/train_synthetic.py \
+    "$PY" tools/train_synthetic.py \
         --data-dir datasets/KFuji_HiddenFruits \
         --backbone vmamba_tiny \
         --stage2-only logs/physics_pretrain_flir_combined/physics_encoder.pth \

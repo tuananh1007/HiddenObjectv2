@@ -6,16 +6,27 @@
 #
 # Eval-only — no training needed. ~20 min per epsilon × 6 epsilons × 2 attacks.
 #
-# Usage (from Code/HiddenObjectv2/):
-#   bash run_ijcv_eval_adversarial_flir.sh
+# Usage (from the code root, HiddenObjectv2/):
+#   bash scripts/run_ijcv_eval_adversarial_flir.sh
+#
+# Environment: PYTHON, SKIP_PREFLIGHT, CUDA_VISIBLE_DEVICES (default 0). This script runs one
+# job at a time, so GPU_A and GPU_B do not apply.
+# PERSON_CKPT overrides the checkpoint that is evaluated.
 # ─────────────────────────────────────────────────────────────────────
 
 set -e
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
+source "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
 
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+
+PERSON_CKPT="${PERSON_CKPT:-logs/exp13_person_baseline_vmamba/ckpt/s2_epoch_030.pth}"
+FLIR_HR_HINT="Build it with: python tools/prepare_flir_adas_thermal.py --flir-root datasets/FLIR_ADAS_v2 --out-root datasets_hr --height 373 --width 548"
+
+require_path "$PERSON_CKPT" \
+    "No released script writes this path. Point PERSON_CKPT at a VMamba-Tiny checkpoint trained on datasets_hr/FLIR_ADAS_Person with tools/train_synthetic.py. scripts/run_ijcv_multiseed_flir.sh trains comparable models (logs/multiseed_flir_person_seed42/ckpt/s2_epoch_030.pth)."
+require_path datasets_hr/FLIR_ADAS_Person "$FLIR_HR_HINT"
+preflight_done
 
 echo "============================================================"
 echo "  IJCV Adversarial Evaluation on FLIR Person"
@@ -24,9 +35,8 @@ echo "============================================================"
 
 echo ""
 echo ">>> FLIR Person VMamba-Tiny adversarial eval"
-conda run -n hiddenfruit --no-capture-output \
-    python tools/eval_adversarial.py \
-        --ckpt logs/exp13_person_baseline_vmamba/ckpt/s2_epoch_030.pth \
+"$PY" tools/eval_adversarial.py \
+        --ckpt "$PERSON_CKPT" \
         --data-dir datasets_hr/FLIR_ADAS_Person \
         --backbone vmamba_tiny \
         --img-h 373 --img-w 548 \
@@ -36,9 +46,11 @@ conda run -n hiddenfruit --no-capture-output \
         --name "FLIR Person VMamba-Tiny" \
         --out-json logs/adversarial_flir_person_vmamba.json \
     2>&1 | tee logs_adversarial_flir_person.txt
+RC=${PIPESTATUS[0]}
 
 echo ""
 echo "============================================================"
 echo "  Adversarial eval complete — $(date)"
 echo "  Report: logs/adversarial_flir_person_vmamba.json"
 echo "============================================================"
+exit "$RC"

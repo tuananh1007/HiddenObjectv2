@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # run_occ_cgattn.sh
-# Re-run experiments originally executed on the old machine (home/tuananh) so
-# all results are consistent on the current RTX 6000 Ada hardware.
+# Occluded-RGB and count-guided attention experiments.
 #
 # Experiments covered:
 #   physics_occ       — Exp 9: physics model on HiddenFruits_HeatPulse_Occ
@@ -10,27 +9,36 @@
 #   cg_attn_heatpulse — Exp 10: count-guided attention on HeatPulse
 #   cg_attn_passive   — Exp 10: count-guided attention on Passive
 #
-# All run sequentially on GPU 1. Total wall time: ~30 min.
+# All run sequentially on GPU_B. Total wall time: ~30 min.
 #
-# Usage (from Code/HiddenObjectv2/):
-#   bash run_occ_cgattn.sh
+# Usage (from the code root, HiddenObjectv2/):
+#   bash scripts/run_occ_cgattn.sh
+# Environment: PYTHON, GPU_B, SKIP_PREFLIGHT.
 
-OURS_V2_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$OURS_V2_DIR"
+source "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
 
-export CUDA_VISIBLE_DEVICES=1
+export CUDA_VISIBLE_DEVICES="$GPU_B"
 
 echo "============================================================"
 echo "  run_occ_cgattn.sh — starting $(date)"
-echo "  GPU 1 free: $(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -i 1) MiB"
+echo "  GPU $GPU_B free: $(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -i "$GPU_B") MiB"
 echo "============================================================"
+
+# Inputs
+require_path datasets/HiddenFruits_HeatPulse_Occ \
+    "Build it with: python tools/generate_synthetic_data.py --out-dir datasets/HiddenFruits_HeatPulse_Occ --mode heat_pulse --occlude-rgb"
+require_path datasets/HiddenFruits_HeatPulse \
+    "Build it with: python tools/generate_synthetic_data.py --out-dir datasets/HiddenFruits_HeatPulse --mode heat_pulse"
+require_path datasets/HiddenFruits_Passive \
+    "Build it with: python tools/generate_synthetic_data.py --out-dir datasets/HiddenFruits_Passive --mode passive"
+preflight_done
 
 run_exp() {
     local label="$1"; shift
     local logfile="$1"; shift
     echo ""
     echo ">>> [$label] starting at $(date)"
-    conda run -n hiddenfruit --no-capture-output "$@" 2>&1 | tee "$logfile"
+    "$@" 2>&1 | tee "$logfile"
     local rc=${PIPESTATUS[0]}
     echo ">>> [$label] finished (rc=$rc) at $(date)"
     return $rc
@@ -40,7 +48,7 @@ RC=0
 
 # ── Exp 9: Physics model on occluded dataset ──────────────────────────────────
 run_exp "physics_occ" "logs_physics_occ.txt" \
-    python tools/train_synthetic.py \
+    "$PY" tools/train_synthetic.py \
         --data-dir datasets/HiddenFruits_HeatPulse_Occ \
         --backbone stub \
         --stage1-epochs 20 --stage2-epochs 30 \
@@ -53,7 +61,7 @@ run_exp "physics_occ" "logs_physics_occ.txt" \
 
 # ── Exp 9: RGB-only baselines ─────────────────────────────────────────────────
 run_exp "rgb_unet_occ" "logs_rgb_unet_occ.txt" \
-    python tools/train_rgb_baseline.py \
+    "$PY" tools/train_rgb_baseline.py \
         --data-dir datasets/HiddenFruits_HeatPulse_Occ \
         --arch unet \
         --epochs 50 \
@@ -64,7 +72,7 @@ run_exp "rgb_unet_occ" "logs_rgb_unet_occ.txt" \
     || RC=$?
 
 run_exp "rgb_deeplabv3p_occ" "logs_rgb_deeplabv3p_occ.txt" \
-    python tools/train_rgb_baseline.py \
+    "$PY" tools/train_rgb_baseline.py \
         --data-dir datasets/HiddenFruits_HeatPulse_Occ \
         --arch deeplabv3p \
         --epochs 50 \
@@ -76,7 +84,7 @@ run_exp "rgb_deeplabv3p_occ" "logs_rgb_deeplabv3p_occ.txt" \
 
 # ── Exp 10: Count-guided attention ────────────────────────────────────────────
 run_exp "cg_attn_heatpulse" "logs_cg_attn_heatpulse.txt" \
-    python tools/train_synthetic.py \
+    "$PY" tools/train_synthetic.py \
         --data-dir datasets/HiddenFruits_HeatPulse \
         --backbone stub \
         --stage1-epochs 20 --stage2-epochs 30 \
@@ -88,7 +96,7 @@ run_exp "cg_attn_heatpulse" "logs_cg_attn_heatpulse.txt" \
     || RC=$?
 
 run_exp "cg_attn_passive" "logs_cg_attn_passive.txt" \
-    python tools/train_synthetic.py \
+    "$PY" tools/train_synthetic.py \
         --data-dir datasets/HiddenFruits_Passive \
         --backbone stub \
         --stage1-epochs 20 --stage2-epochs 30 \

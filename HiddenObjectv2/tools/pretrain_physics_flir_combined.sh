@@ -12,23 +12,26 @@
 #  Prerequisites:
 #    1. LLVIP already present at datasets/LLVIP/  (see download_datasets.sh)
 #    2. FLIR ADAS v2 manually downloaded and extracted to datasets/FLIR_ADAS_v2/
-#       (Register for free at https://www.flir.com/oem/adas/adas-dataset-form/,
+#       (Get it from https://adas-dataset-v2.flirconservator.com/,
 #        download FLIR_ADAS_v2.zip ~5.2 GB, extract to datasets/FLIR_ADAS_v2/)
 #    3. KFuji present at datasets/KFuji_HiddenFruits_Ellipse/
 #
-#  Usage (from Code/HiddenObjectv2/):
+#  Usage (from the code root, HiddenObjectv2/, with the hiddenobjectv2 environment active):
 #    bash tools/pretrain_physics_flir_combined.sh [--epochs N] [--batch-size B]
+#  PYTHON sets the interpreter (default: `python` of the active environment).
 #
 #  The checkpoint is saved to:
 #    logs/physics_pretrain_flir_combined/physics_encoder.pth
 #
-#  After pretraining, fine-tune (Stage 2) with:
+#  With --stage2 the script runs the pretraining above (again, if it was already done,
+#  overwriting the checkpoint) and then fine-tunes the CNN stub on KFuji:
 #    bash tools/pretrain_physics_flir_combined.sh --stage2
 # =============================================================================
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
+PY="${PYTHON:-python}"
 
 # Defaults
 EPOCHS=15
@@ -74,8 +77,8 @@ if [[ ! -d "$FLIR_DIR" ]]; then
     echo "  ERROR: FLIR ADAS v2 not found at $FLIR_DIR"
     echo ""
     echo "  Download instructions:"
-    echo "    1. Go to: https://www.flir.com/oem/adas/adas-dataset-form/"
-    echo "    2. Fill out the free registration form"
+    echo "    1. Go to: https://adas-dataset-v2.flirconservator.com/"
+    echo "    2. Follow the steps on that page to get access"
     echo "    3. Download FLIR_ADAS_v2.zip (~5.2 GB)"
     echo "    4. Extract:  unzip FLIR_ADAS_v2.zip -d $ROOT/datasets/"
     echo "    5. Verify:   ls $FLIR_DIR/images_thermal_train/data/ | wc -l"
@@ -128,19 +131,18 @@ echo "============================================================"
 echo "  Stage 1: Physics Pretraining"
 echo "============================================================"
 
-conda run -n hiddenfruit --no-capture-output \
-    python "$ROOT/tools/pretrain_physics_unlabeled.py" \
-        --data-dir        "$FLIR_DIR" \
-        --dataset-format  flir \
-        --split           train \
-        --extra-dirs      "$LLVIP_DIR/infrared/train,$KFUJI_DIR" \
-        --epochs          "$EPOCHS" \
-        --batch-size      "$BATCH" \
-        --lr              "$LR" \
-        --crop-h          "$CROP_H" \
-        --crop-w          "$CROP_W" \
-        --num-workers     4 \
-        --out-ckpt        "$OUT_CKPT"
+"$PY" "$ROOT/tools/pretrain_physics_unlabeled.py" \
+    --data-dir        "$FLIR_DIR" \
+    --dataset-format  flir \
+    --split           train \
+    --extra-dirs      "$LLVIP_DIR/infrared/train,$KFUJI_DIR" \
+    --epochs          "$EPOCHS" \
+    --batch-size      "$BATCH" \
+    --lr              "$LR" \
+    --crop-h          "$CROP_H" \
+    --crop-w          "$CROP_W" \
+    --num-workers     4 \
+    --out-ckpt        "$OUT_CKPT"
 
 echo ""
 echo "  Checkpoint saved: $OUT_CKPT"
@@ -152,22 +154,21 @@ if [[ $DO_STAGE2 -eq 1 ]]; then
     echo "  Stage 2: CNN Stub Fine-tuning from FLIR+LLVIP+KFuji ckpt"
     echo "============================================================"
 
-    conda run -n hiddenfruit --no-capture-output \
-        python "$ROOT/tools/train_synthetic.py" \
-            --data-dir       "$KFUJI_DIR" \
-            --backbone       stub \
-            --stage2-only    "$OUT_CKPT" \
-            --img-h          373  --img-w 548 \
-            --stage2-epochs  30 \
-            --batch-size     1 \
-            --lr             6e-5 \
-            --tta --tta-scales 0.9,1.0,1.1 \
-            --log-dir        "$ROOT/logs/kfuji_cnn_flir_combined"
+    "$PY" "$ROOT/tools/train_synthetic.py" \
+        --data-dir       "$KFUJI_DIR" \
+        --backbone       stub \
+        --stage2-only    "$OUT_CKPT" \
+        --img-h          373  --img-w 548 \
+        --stage2-epochs  30 \
+        --batch-size     1 \
+        --lr             6e-5 \
+        --tta --tta-scales 0.9,1.0,1.1 \
+        --log-dir        "$ROOT/logs/kfuji_cnn_flir_combined"
 
     echo ""
     echo "  Fine-tuning complete."
-    echo "  Evaluate with:"
-    echo "    conda run -n hiddenfruit python tools/eval_tta.py \\"
+    echo "  Evaluate with (from the code root, HiddenObjectv2/):"
+    echo "    python tools/eval_tta.py \\"
     echo "        --checkpoint $ROOT/logs/kfuji_cnn_flir_combined/ckpt/best.pth \\"
     echo "        --backbone stub \\"
     echo "        --data-dir $KFUJI_DIR \\"
@@ -178,12 +179,9 @@ fi
 echo ""
 echo "============================================================"
 echo "  Done."
-echo "  Next steps:"
-echo "    # Fine-tune from this checkpoint:"
-echo "    bash tools/pretrain_physics_flir_combined.sh --stage2"
-echo ""
-echo "    # Or manually fine-tune VMamba:"
-echo "    conda run -n hiddenfruit python tools/train_synthetic.py \\"
+echo "  Next steps (from the code root, HiddenObjectv2/):"
+echo "    # Fine-tune VMamba from this checkpoint:"
+echo "    python tools/train_synthetic.py \\"
 echo "        --data-dir $KFUJI_DIR \\"
 echo "        --backbone vmamba_tiny \\"
 echo "        --stage2-only $OUT_CKPT \\"

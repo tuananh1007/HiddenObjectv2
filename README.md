@@ -74,8 +74,10 @@ This repository provides the official implementation of **HiddenObject** — a p
 
 ```bash
 git clone https://github.com/StructuresComp/HiddenObjectv2.git
-cd HiddenObjectv2
+cd HiddenObjectv2/HiddenObjectv2
 ```
+
+The second `HiddenObjectv2` is the folder that holds the code (the *code root*). Every command in this README and in the [code README](HiddenObjectv2/README.md) runs from there.
 
 ### Step 2 — Create conda environment
 
@@ -84,11 +86,19 @@ conda env create -f environment.yml
 conda activate hiddenobjectv2
 ```
 
-### Step 3 — Build selective-scan CUDA extension
+The pip list in `environment.yml` does not include `mamba-ssm` and `causal-conv1d`: both build from source and import torch while building, which fails inside `conda env create`. The code tries to import `mamba_ssm` and continues without it, using the selective-scan extension of Step 3. To install them anyway, run this after activation (it needs the CUDA compiler):
+
+```bash
+pip install --no-build-isolation "causal-conv1d>=1.2.0" "mamba-ssm>=2.0.0"
+```
+
+### Step 3 — Selective-scan CUDA extension (optional rebuild)
+
+A prebuilt binary for CPython 3.10 on Linux x86-64 is included in `models/encoders/selective_scan/`, and the VMamba code loads it. Rebuild it only if it does not load on your machine. The build needs `nvcc` matching your CUDA version:
 
 ```bash
 cd models/encoders/selective_scan
-pip install -e .
+pip install --no-build-isolation -e .
 cd -
 ```
 
@@ -104,6 +114,18 @@ To verify without a GPU:
 python tools/smoke_test.py --device cpu
 ```
 
+### Step 5 — Download the VMamba ImageNet weights
+
+The `vmamba_tiny` backbone loads ImageNet weights from a fixed path under the code root:
+
+```
+pretrained/vmamba/vssmtiny_dp01_ckpt_epoch_292.pth
+```
+
+The file is an asset of the VMamba v0 classification release: [release page](https://github.com/MzeroMiko/VMamba/releases/tag/%23v0cls), [direct link](https://github.com/MzeroMiko/VMamba/releases/download/%23v0cls/vssmtiny_dp01_ckpt_epoch_292.pth). Keep the file name unchanged.
+
+If the file is missing, the code prints `Failed loading checkpoint` and continues with a **randomly initialised backbone**. Every experiment script that trains a VMamba model checks for the file and stops if it is missing (`SKIP_PREFLIGHT=1` turns this into a warning). The `stub` backbone needs no weights.
+
 ---
 
 ## Datasets
@@ -112,11 +134,11 @@ python tools/smoke_test.py --device cpu
 
 | Dataset | Description | Download |
 |---------|-------------|----------|
-| **KFuji RGB-DS** | Apple occlusion RGB + depth; we synthesize thermal from near-IR | [Uni. Girona](http://www.grap.udl.cat/publicacions/Datasets/KFuji_RGBDS/) |
-| **FLIR ADAS v2** | Aligned RGB-thermal pairs, person + vehicle | [FLIR](https://www.flir.com/oem/adas/adas-dataset-form/) |
-| **IRTPVC** | Thermal video of people in controlled environment | [Project page](https://github.com/yimingli1998/IRTPVC) |
-| **CART** | Agricultural cart detection with RGB-thermal | [Paper](https://arxiv.org/abs/2310.00970) |
-| **CitrusFarm** | Citrus orchard RGB-thermal | [Project page](https://tronger.github.io/CitrusFarm/) |
+| **KFuji RGB-DS** | Apple occlusion RGB + depth; we synthesize thermal from near-IR | [GRAP, Universitat de Lleida](https://grap.udl.cat/en/publications/kfuji-rgb-ds-database/) |
+| **FLIR ADAS v2** | Aligned RGB-thermal pairs, person + vehicle | [Teledyne FLIR](https://adas-dataset-v2.flirconservator.com/) |
+| **IRTPVC** | PVC-Infrared: pulsed thermography sequences of PVC plates with subsurface defects | [Kaggle](https://www.kaggle.com/datasets/ziangwei/irtpvc), [paper](https://doi.org/10.3390/app13052901) |
+| **CART** | Caltech Aerial RGB-Thermal dataset: aerial RGB-thermal pairs with semantic segmentation labels | [Paper](https://arxiv.org/abs/2403.08997) |
+| **CitrusFarm** | Citrus orchard RGB-thermal | [Project page](https://ucr-robotics.github.io/Citrus-Farm-Dataset/) |
 | **LLVIP** | Low-light visible-infrared paired pedestrian | [GitHub](https://github.com/bupt-ai-cz/LLVIP) |
 
 ### HiddenFruits Datasets (our data, provided separately)
@@ -132,30 +154,62 @@ python tools/smoke_test.py --device cpu
 
 ### Dataset Preparation
 
+Extract the raw downloads to these folders first (paths relative to the code root):
+
+| Raw data | Expected at |
+|----------|-------------|
+| KFuji RGB-DS | `datasets/preprocessed data/` (the folder with `images/`, `annotations/`, `square_annotations1/`, `sets/`) |
+| FLIR ADAS v2 | `datasets/FLIR_ADAS_v2/` (with `images_thermal_train/`) |
+| CART | `datasets/CART_raw/labeled_rgbt_pairs/`, and the CART code repository at `datasets/CART_raw/repo/` (for the split files) |
+
 ```bash
-cd HiddenObjectv2
-
-# KFuji → HiddenFruits thermal format
+# KFuji → HiddenFruits thermal format, one dataset per mask type
 python tools/prepare_kfuji.py \
-    --src datasets/KFuji_HiddenFruits_raw \
-    --dst datasets/KFuji_HiddenFruits
+    --kfuji-dir "datasets/preprocessed data" \
+    --out-dir datasets/KFuji_HiddenFruits_Ellipse --mask-type ellipse
+python tools/prepare_kfuji.py \
+    --kfuji-dir "datasets/preprocessed data" \
+    --out-dir datasets/KFuji_HiddenFruits_BBox --mask-type box
 
-# FLIR ADAS v2 → our format
+# FLIR ADAS v2 → our format; each call writes FLIR_ADAS_Person and FLIR_ADAS_Vehicle
+# 120x160, for the stub runs in scripts/run_all_full_res.sh
 python tools/prepare_flir_adas_thermal.py \
-    --src datasets/FLIR_ADAS_v2_raw \
-    --dst-person datasets/FLIR_ADAS_Person \
-    --dst-vehicle datasets/FLIR_ADAS_Vehicle
+    --flir-root datasets/FLIR_ADAS_v2 --out-root datasets \
+    --height 120 --width 160
+# 373x548, for the VMamba runs
+python tools/prepare_flir_adas_thermal.py \
+    --flir-root datasets/FLIR_ADAS_v2 --out-root datasets_hr \
+    --height 373 --width 548
 
-# CART dataset
-python tools/prepare_cart.py \
-    --src datasets/CART_raw \
-    --dst datasets/CART
+# CART dataset → datasets/CART
+python tools/prepare_cart.py --cart-root datasets/CART_raw --out-root datasets
+
+# LLVIP → datasets/LLVIP (physics pre-training only)
+pip install huggingface_hub
+bash tools/download_datasets.sh --out-dir datasets/ --llvip
 
 # Synthetic data (no download needed)
 python tools/generate_synthetic_data.py \
     --n-train 500 --n-test 100 --height 480 --width 640 --frames 8 \
     --out-dir datasets/HiddenFruits_SynTrain
 ```
+
+The experiment scripts read the folders below. `HiddenFruits_HeatPulse`, `_Passive` and `_LowContrast` can be regenerated with `tools/generate_synthetic_data.py`; the release does not record the sample counts and image sizes used for the paper. The generator writes into the output folder without asking, so do not point it at a downloaded copy.
+
+| Folder | How to get it |
+|--------|---------------|
+| `datasets/KFuji_HiddenFruits_Ellipse`, `datasets/KFuji_HiddenFruits_BBox` | `tools/prepare_kfuji.py`, commands above |
+| `datasets/KFuji_HiddenFruits` | The scripts call this the "true GT" variant. The release does not record how it was built: `tools/prepare_kfuji.py` offers only ellipse and box masks, and writes ellipse masks to this folder by default |
+| `datasets/KFuji_HiddenFruits_LowContrast` | `python tools/rescale_thermal_contrast.py --src datasets/KFuji_HiddenFruits --dst datasets/KFuji_HiddenFruits_LowContrast --scale 0.2 --noise-std 0.10 --seed 42` |
+| `datasets/FLIR_ADAS_{Person,Vehicle}`, `datasets_hr/FLIR_ADAS_{Person,Vehicle}` | `tools/prepare_flir_adas_thermal.py`, commands above |
+| `datasets/HiddenFruits_HeatPulse` | Data download, or `python tools/generate_synthetic_data.py --mode heat_pulse --out-dir datasets/HiddenFruits_HeatPulse` |
+| `datasets/HiddenFruits_Passive` | Data download, or `python tools/generate_synthetic_data.py --mode passive --out-dir datasets/HiddenFruits_Passive` |
+| `datasets/HiddenFruits_LowContrast` | Data download, or `python tools/generate_synthetic_data.py --mode low_contrast --frames 8 --out-dir datasets/HiddenFruits_LowContrast` |
+| `datasets/HiddenFruits_HeatPulse_Occ` | `python tools/generate_synthetic_data.py --mode heat_pulse --occlude-rgb --out-dir datasets/HiddenFruits_HeatPulse_Occ` |
+| `datasets/HiddenFruits_HeatPulse_Occ_HR` | Read by `tools/prepare_v1_data.py`. The release records no command for it |
+| `datasets/HiddenFruits_Real` | Data download. The release has no script that builds it |
+| `datasets/CitrusFarm_HR` | `python tools/prepare_new_datasets.py --dataset citrusfarm`, which reads `datasets/CitrusFarm/CitrusFarm_processed/`. The release has no script that builds that input from the raw data. Used for physics pre-training only |
+| `datasets_v1/` | `python tools/prepare_v1_data.py --dataset all` (for the V1 baselines) |
 
 ### Dataset Format
 
@@ -179,15 +233,13 @@ datasets/<DatasetName>/
 ### Option A — Smoke test with synthetic data (fastest)
 
 ```bash
-cd HiddenObjectv2
-
 # Generate tiny smoke-test dataset (20 samples, ~5 seconds)
 python tools/generate_synthetic_data.py --smoke-test
 # → datasets/HiddenFruits_SmokeTest/
 
 # Run smoke test: verifies all physics modules end-to-end
 python tools/smoke_test.py --data-dir datasets/HiddenFruits_SmokeTest
-# Expected: 7 PASS lines
+# Expected: 8 PASS lines (7 module checks + dataset loading)
 ```
 
 ### Option B — Full synthetic training (no real data needed)
@@ -195,7 +247,8 @@ python tools/smoke_test.py --data-dir datasets/HiddenFruits_SmokeTest
 ```bash
 # Generate training set
 python tools/generate_synthetic_data.py \
-    --n-train 500 --n-test 100 --height 480 --width 640 --frames 8
+    --n-train 500 --n-test 100 --height 480 --width 640 --frames 8 \
+    --out-dir datasets/HiddenFruits_SynTrain
 
 # Train with stub backbone (CPU/GPU, no VMamba CUDA ext needed)
 python tools/train_synthetic.py \
@@ -231,56 +284,108 @@ L = L_seg + λ_pde * L_PDE + λ_count * L_count
 
 ### Training Commands
 
+`tools/train_synthetic.py` is the trainer the experiment scripts use, for synthetic and real data alike. The commands below are taken from those scripts. Each run writes `train.log` to `--log-dir` and checkpoints to `<log-dir>/ckpt/`: `best.pth` (highest mIoU on `test.txt`; the trainer has no separate validation split) and `s2_epoch_<N>.pth`.
+
+`--stage2-only <checkpoint>` skips Stage 1 and starts from an existing Stage 1 physics checkpoint. Build the two used by the KFuji and FLIR runs first:
+
 ```bash
-cd HiddenObjectv2
+# LLVIP + KFuji → logs/physics_pretrain_combined/physics_encoder.pth
+python tools/pretrain_physics_unlabeled.py \
+    --data-dir datasets/LLVIP --dataset-format llvip \
+    --extra-dirs datasets/KFuji_HiddenFruits_Ellipse \
+    --epochs 50 --batch-size 4 --crop-h 256 --crop-w 256 \
+    --out-ckpt logs/physics_pretrain_combined/physics_encoder.pth
 
-# HiddenFruits HeatPulse (primary benchmark)
-python train.py \
-    --dataset hiddenfruit_heatpulse \
-    --backbone vmamba_tiny \
-    --devices 0 \
-    --stage1-epochs 30 --epochs 200 \
-    --batch-size 4 --lr 6e-5 \
-    --log-dir logs/heatpulse_vmamba_seed42 \
-    --seed 42
+# FLIR + LLVIP + KFuji → logs/physics_pretrain_flir_combined/physics_encoder.pth
+bash tools/pretrain_physics_flir_combined.sh
+```
 
-# HiddenFruits_Real (fine-tuning from HeatPulse checkpoint)
+The first command is the one `tools/download_datasets.sh` prints ("Option A"). The two datasets differ in image size, so a crop is required: without one, a batch that mixes them fails. The 256×256 crop is the one `tools/pretrain_physics_flir_combined.sh` uses; the release does not record which crop the original checkpoint was trained with.
+
+```bash
+# KFuji, VMamba-Tiny (from scripts/run_all_full_res.sh)
 python tools/train_synthetic.py \
-    --data-dir datasets/HiddenFruits_Real \
+    --data-dir datasets/KFuji_HiddenFruits_Ellipse \
     --backbone vmamba_tiny \
-    --ckpt logs/heatpulse_vmamba_seed42/ckpt/best.pth \
-    --stage1-epochs 10 --stage2-epochs 30 \
-    --batch-size 2 --lr 2e-5 \
-    --log-dir logs/hiddenfruit_real_seed42
+    --stage2-only logs/physics_pretrain_combined/physics_encoder.pth \
+    --stage2-epochs 30 --batch-size 4 \
+    --img-h 373 --img-w 548 --lr 6e-5 --num-workers 4 \
+    --log-dir logs/kfuji_vmamba_v5_full --val-every 5
 
-# FLIR ADAS Person
-python train.py \
-    --dataset flir_person \
+# HiddenFruits HeatPulse, CNN stub, both stages (from scripts/run_all_full_res.sh)
+python tools/train_synthetic.py \
+    --data-dir datasets/HiddenFruits_HeatPulse \
+    --backbone stub --stage1-epochs 20 --stage2-epochs 30 \
+    --batch-size 8 --img-h 120 --img-w 160 --num-workers 4 \
+    --log-dir logs/compare_heat_pulse_full --val-every 5
+
+# FLIR ADAS Person, VMamba-Tiny (from scripts/run_ijcv_multiseed_flir.sh)
+python tools/train_synthetic.py \
     --backbone vmamba_tiny \
-    --devices 0 \
-    --stage1-epochs 20 --epochs 150 \
-    --batch-size 4 --lr 6e-5 \
-    --log-dir logs/flir_person_vmamba
+    --stage2-only logs/physics_pretrain_flir_combined/physics_encoder.pth \
+    --stage2-epochs 30 --batch-size 2 --num-frames 4 \
+    --img-h 373 --img-w 548 --lr 6e-5 --num-workers 4 \
+    --val-every 5 --ckpt-every 10 \
+    --data-dir datasets_hr/FLIR_ADAS_Person \
+    --seed 42 --log-dir logs/multiseed_flir_person_seed42
+
+# FLIR ADAS Vehicle, VMamba-Tiny (from scripts/run_ijcv_multiseed_flir.sh)
+python tools/train_synthetic.py \
+    --backbone vmamba_tiny \
+    --stage2-only logs/physics_pretrain_flir_combined/physics_encoder.pth \
+    --stage2-epochs 30 --batch-size 2 --num-frames 4 \
+    --img-h 373 --img-w 548 --lr 6e-5 --num-workers 4 \
+    --val-every 5 --ckpt-every 10 \
+    --data-dir datasets_hr/FLIR_ADAS_Vehicle \
+    --seed 42 --log-dir logs/multiseed_flir_vehicle_seed42
+
+# HiddenFruits_Real, VMamba-Tiny (from scripts/run_phase0_real_seeds.sh)
+python tools/train_synthetic.py \
+    --backbone vmamba_tiny \
+    --stage2-epochs 30 --batch-size 2 --num-frames 8 \
+    --img-h 480 --img-w 360 --lr 6e-5 --num-workers 4 \
+    --val-every 5 --ckpt-every 10 \
+    --data-dir datasets/HiddenFruits_Real \
+    --stage2-only logs/physics_pretrain_citrusfarm/physics_encoder.pth \
+    --seed 42 --log-dir logs/hiddenfruit_real_seed42
+```
+
+The original HiddenFruits_Real command was not released; the one above is reconstructed from the phase 2 and phase 3 scripts. The settings of its CitrusFarm Stage 1 checkpoint are not recorded either; the [code README](HiddenObjectv2/README.md) gives a pre-training command with the tool's default settings. No released script trains VMamba on HiddenFruits_HeatPulse.
+
+**`train.py`** is a separate, config-driven trainer. It takes its dataset, backbone, schedule and log folder from `configs/config_hiddenfruits.py` (by default `datasets/HiddenFruits`, the `v1_small` backbone and 500 epochs) and accepts only `--ablate_alpha`, `--ablate_k`, `-d/--devices`, `-c/--continue`, `--local-rank`, `-p/--port` and `-n/--dataset_name`; the dataset name is ignored, and `--continue` currently stops with an error because the checkpoint is restored before the optimizer exists. Edit the config to change anything else. Each epoch draws `num_train_imgs // batch_size + 1` batches per process, so with the default config each process needs at least 1004 training samples. `python tools/generate_synthetic_data.py --n-train 1004 --n-test 200 --height 480 --width 640 --frames 8` writes such a set to `datasets/HiddenFruits`. The `v1_small` backbone looks for its ImageNet weights at `pretrained/vmamba/vssmsmall_dp03_ckpt_epoch_238.pth`. Unlike `tools/train_synthetic.py`, `train.py` can use several GPUs:
+
+```bash
+# Single GPU
+python train.py --devices 0
 
 # Multi-GPU distributed training
-python -m torch.distributed.launch --nproc_per_node=4 train.py \
-    --dataset hiddenfruit_heatpulse --devices 0,1,2,3 \
-    --backbone vmamba_tiny --batch-size 16 --lr 2e-4
+python -m torch.distributed.launch --nproc_per_node=4 train.py --devices 0,1,2,3
 ```
 
 ### Run All IJCV Experiments (automated)
 
 ```bash
-# Full experimental pipeline (~25 GPU-hours on RTX A6000 48 GB)
-cd HiddenObjectv2
+# IJCV experiments: data preparation, evaluation, multi-seed training,
+# temporal ablation, V1 baselines (about 67 hours on one GPU, as estimated in the script)
 bash scripts/run_ijcv_all.sh
 
-# Individual phases
-bash scripts/run_all_phases.sh          # Phases 1–4 sequentially
-bash scripts/run_ijcv_temporal_ablation.sh  # T=1,2,4,8 ablation
+# Parts of it
+bash scripts/run_ijcv_all.sh phase1         # evaluation only
 bash scripts/run_ijcv_multiseed_flir.sh     # Multi-seed (42,43,44) on FLIR
-bash scripts/run_ablations.sh               # Architecture ablation studies
+bash scripts/run_ijcv_temporal_ablation.sh  # T=1,2,4,8 ablation (T=1,2,4 on FLIR)
+
+# Not part of run_ijcv_all.sh
+bash scripts/run_all_full_res.sh            # KFuji (VMamba); HeatPulse, Passive and FLIR (stub)
+bash scripts/run_ablations.sh               # PhysicsEncoder ablations: constant α, constant k
+bash scripts/run_all_phases.sh              # HiddenFruits_Real: zero-shot evaluation, T=8 runs
+                                            # (3 seeds), temporal and pre-training ablations,
+                                            # transfer to FLIR Person and KFuji
 ```
+
+The scripts depend on datasets and checkpoints that other commands produce. Each one checks its inputs, lists those that are missing and stops; `SKIP_PREFLIGHT=1` turns this into a warning. `run_ijcv_all.sh` checks only the inputs it reads itself: the scripts it calls check their own when they start. If one of them stops or fails, `run_ijcv_all.sh` goes on with the next step, lists the failed steps at the end and exits with code 1. The inputs of every script, where each comes from, and the environment variables that select the interpreter and GPUs are listed in [Experiment scripts](HiddenObjectv2/README.md#experiment-scripts).
+
+- Phase 1 of `run_ijcv_all.sh` evaluates FLIR checkpoints at paths that no released script writes. Set `PERSON_CKPT` and `VEHICLE_CKPT` to your own, for example those from `run_ijcv_multiseed_flir.sh`.
+- `run_all_phases.sh` trains the reference runs `logs/hiddenfruit_real_seed42`, `43` and `44` unless they exist. A seed folder is kept when its `train.log` shows a completed run or when it holds `ckpt/best.pth`; any other seed folder is deleted and retrained.
 
 ---
 
@@ -288,60 +393,93 @@ bash scripts/run_ablations.sh               # Architecture ablation studies
 
 ### Standard Evaluation
 
-```bash
-cd HiddenObjectv2
+Checkpoints from `tools/train_synthetic.py` are evaluated with the `tools/eval_*.py` scripts:
 
+```bash
+# FLIR Person, in-domain (from scripts/run_ijcv_eval_flir_detailed.sh)
+python tools/eval_flir_detailed.py \
+    --ckpt logs/multiseed_flir_person_seed42/ckpt/s2_epoch_030.pth \
+    --data-dir datasets_hr/FLIR_ADAS_Person \
+    --backbone vmamba_tiny --img-h 373 --img-w 548 --num-frames 4 \
+    --name "Person in-domain VMamba" \
+    --out-json logs/eval_flir_person_indomain_vmamba.json
+```
+
+`eval.py` evaluates checkpoints from `train.py` only, on the dataset set in `configs/config_hiddenfruits.py`:
+
+```bash
+# train.py keeps the best epoch as epoch-<N>.pth
 python eval.py \
-    --checkpoint logs/heatpulse_vmamba_seed42/ckpt/best.pth \
-    --dataset hiddenfruit_heatpulse \
+    --checkpoint logs/HiddenFruits_v1_small_task2_physics/checkpoint/epoch-[0-9]*.pth \
     --devices 0
 ```
 
-**Metrics reported:**
-- `mIoU`, `mAcc` — standard segmentation
+Do not pass it a `tools/train_synthetic.py` checkpoint. Those store their weights under a different key, so `eval.py` loads none of them, raises no error, and reports metrics for a model without your trained weights.
+
+**Metrics reported by `eval.py`:**
+- `mIoU`, `mAcc` — standard segmentation, plus IoU per class
 - `S_α` — structure measure
 - `F_β^w` — weighted F-measure
-- Detection rate (IoU > 0) and count MAE
-- Latency (ms) on device
+- Count MAE
+- Average latency (ms) on device
+
+The detection rate (IoU > 0) is reported by `tools/eval_snr_boundary.py`.
 
 ### Specialized Evaluation Scripts
+
+The checkpoints below come from the training commands above.
 
 ```bash
 # SNR boundary validation (reproduces Table / Fig. snr_boundary)
 python tools/eval_snr_boundary.py \
-    --ckpt logs/heatpulse_vmamba_seed42/ckpt/best.pth \
-    --data-dir datasets/KFuji_HiddenFruits \
-    --backbone vmamba_tiny --num-frames 8 \
+    --ckpt logs/kfuji_vmamba_v5_full/ckpt/best.pth \
+    --data-dir datasets/KFuji_HiddenFruits_Ellipse \
+    --backbone vmamba_tiny --img-h 373 --img-w 548 --num-frames 4 \
     --out-json logs/snr_boundary_kfuji.json
 
 python tools/eval_snr_boundary.py \
-    --ckpt logs/flir_person_vmamba/ckpt/best.pth \
-    --data-dir datasets/FLIR_ADAS_Person \
+    --ckpt logs/multiseed_flir_person_seed42/ckpt/best.pth \
+    --data-dir datasets_hr/FLIR_ADAS_Person \
     --backbone vmamba_tiny --img-h 373 --img-w 548 --num-frames 4 \
     --out-json logs/snr_boundary_flir_person.json
 
-# Adversarial robustness
+# Adversarial robustness, FGSM and PGD (from scripts/run_ijcv_eval_adversarial_flir.sh)
 python tools/eval_adversarial.py \
-    --ckpt logs/flir_person_vmamba/ckpt/best.pth \
-    --data-dir datasets/FLIR_ADAS_Person \
-    --eps-list 0.01 0.05 0.10 0.20
+    --ckpt logs/multiseed_flir_person_seed42/ckpt/s2_epoch_030.pth \
+    --data-dir datasets_hr/FLIR_ADAS_Person \
+    --backbone vmamba_tiny --img-h 373 --img-w 548 --num-frames 4 \
+    --epsilons 0.001,0.005,0.01,0.02,0.05,0.1 --pgd-steps 10 \
+    --out-json logs/adversarial_flir_person_vmamba.json
 
-# Cross-material generalization (person → vehicle, vehicle → person)
+# Cross-material generalization, one call per direction
+# person → vehicle
 python tools/eval_cross_material.py \
-    --ckpt-person logs/flir_person_vmamba/ckpt/best.pth \
-    --ckpt-vehicle logs/flir_vehicle_vmamba/ckpt/best.pth \
-    --data-dir-person datasets/FLIR_ADAS_Person \
-    --data-dir-vehicle datasets/FLIR_ADAS_Vehicle
+    --ckpt logs/multiseed_flir_person_seed42/ckpt/s2_epoch_030.pth \
+    --data-dir datasets_hr/FLIR_ADAS_Vehicle \
+    --backbone vmamba_tiny --img-h 373 --img-w 548 --num-frames 4 \
+    --name "Person->Vehicle"
+# vehicle → person
+python tools/eval_cross_material.py \
+    --ckpt logs/multiseed_flir_vehicle_seed42/ckpt/s2_epoch_030.pth \
+    --data-dir datasets_hr/FLIR_ADAS_Person \
+    --backbone vmamba_tiny --img-h 373 --img-w 548 --num-frames 4 \
+    --name "Vehicle->Person"
 
-# Temporal ablation (T=1,2,4,8 frames)
+# In-domain and cross-material FLIR evaluation in one go, with JSON reports
+PERSON_CKPT=logs/multiseed_flir_person_seed42/ckpt/s2_epoch_030.pth \
+VEHICLE_CKPT=logs/multiseed_flir_vehicle_seed42/ckpt/s2_epoch_030.pth \
+bash scripts/run_ijcv_eval_flir_detailed.sh
+
+# Temporal ablation (T=1,2,4,8 frames); trains the models
 bash scripts/run_ijcv_temporal_ablation.sh
 
-# Occlusion robustness
+# Occlusion robustness on KFuji (from scripts/run_ijcv_all.sh, phase 1)
 python tools/eval_occlusion_analysis.py \
-    --ckpt logs/heatpulse_vmamba_seed42/ckpt/best.pth \
-    --data-dir datasets/HiddenFruits_HeatPulse_Occ
+    --ckpt logs/kfuji_vmamba_v5_full/ckpt/s2_epoch_030.pth \
+    --data-dir datasets/KFuji_HiddenFruits \
+    --backbone vmamba_tiny --img-h 373 --img-w 548
 
-# Leave-One-Test-Out cross-species (apple → orange, pear)
+# Leave-One-Tree-Out cross-validation on KFuji (trees BD04, BD11, BD12); trains the models
 bash scripts/run_loto.sh
 ```
 
@@ -394,20 +532,28 @@ Download and place checkpoints at `HiddenObjectv2/logs/<experiment>/ckpt/best.pt
 ## Edge Deployment (Jetson Orin)
 
 ```bash
-cd HiddenObjectv2
-
-# Export to ONNX + TensorRT
+# Export to ONNX and TorchScript → export/stub_release/model.onnx
+# (stub checkpoint from the HiddenFruits HeatPulse training command above)
 python tools/export_edge.py \
-    --ckpt logs/heatpulse_stub_seed42/ckpt/best.pth \
+    --checkpoint logs/compare_heat_pulse_full/ckpt/best.pth \
     --backbone stub --img-h 480 --img-w 640 \
+    --data-dir datasets/HiddenFruits_HeatPulse \
     --out-dir export/stub_release
 
-# Calibrate on Jetson
-python tools/jetson_calibrate.py --export-dir export/stub_release
+# On the Jetson: build the FP32, FP16 and INT8 TensorRT engines and measure latency
+bash tools/jetson_deploy.sh \
+    --model export/stub_release/model.onnx --backbone stub \
+    --img-h 480 --img-w 640 \
+    --calib-dir datasets/HiddenFruits_HeatPulse
 
-# Deploy
-bash tools/jetson_deploy.sh export/stub_release
+# On the Jetson: write only the INT8 calibration cache (jetson_deploy.sh --calib-dir does this itself)
+python3 tools/jetson_calibrate.py \
+    --onnx export/stub_release/model.onnx \
+    --data-dir datasets/HiddenFruits_HeatPulse \
+    --img-h 480 --img-w 640
 ```
+
+The image size must be the same in all three commands. The two Jetson tools default to 192×256.
 
 **Latency targets:** ≤ 200% overhead vs. RGB-only baseline.
 

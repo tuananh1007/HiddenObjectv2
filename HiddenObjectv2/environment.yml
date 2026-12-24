@@ -4,9 +4,21 @@
 # Create:  conda env create -f environment.yml
 # Activate: conda activate hiddenobjectv2
 #
-# After activation, build the selective-scan CUDA extension:
-#   cd Code/HiddenObjectv1/models/encoders/selective_scan
-#   pip install -e .
+# A prebuilt selective-scan CUDA extension for CPython 3.10 on Linux x86-64 is included in
+# models/encoders/selective_scan/. To rebuild it (needs nvcc), run from the code root
+# (the folder that holds this file), after activation:
+#   cd models/encoders/selective_scan && pip install --no-build-isolation -e .
+#
+# Optional packages, not installed here:
+#   mamba-ssm, causal-conv1d
+#                     models/encoders/vmamba.py tries to import mamba_ssm and continues
+#                     without it, using the selective-scan extension above. Both packages
+#                     build from source and import torch while building, so they cannot be
+#                     installed by the pip list below. Install them after activation with:
+#                       pip install --no-build-isolation "causal-conv1d>=1.2.0" "mamba-ssm>=2.0.0"
+#   huggingface_hub   LLVIP download (tools/download_datasets.sh --llvip)
+#   tensorrt, pycuda  on the Jetson only (tools/jetson_calibrate.py, tools/jetson_deploy.sh);
+#                     tensorrt comes with JetPack
 
 name: hiddenobjectv2
 
@@ -37,18 +49,24 @@ dependencies:
     # Data utilities
     - easydict>=1.9
     - opencv-python>=4.5.0
-    - numpy>=1.24.0
+    - numpy>=1.24.0,<2       # PyTorch 2.1 does not work with NumPy 2
     - tqdm>=4.40.0
+    - tifffile               # reads the CART thermal TIFFs (tools/prepare_cart.py)
 
-    # Mamba SSM (required for HiddenObjectv1 VMamba backbone)
-    - causal-conv1d>=1.2.0
-    - mamba-ssm>=2.0.0
+    # Rebuild of models/encoders/selective_scan (its setup.py imports packaging, and
+    # PyTorch 2.1's extension builder imports pkg_resources, which setuptools 81 removed)
+    - packaging
+    - setuptools<81
 
     # Logging / monitoring
     - tensorboardX>=2.2
 
     # Evaluation helpers
     - fvcore                 # FLOP counting
+    - matplotlib             # figure scripts (tools/viz_*.py, tools/generate_*.py)
+
+    # Edge export: torch.onnx.export in tools/export_edge.py needs the onnx package
+    - onnx<1.18
 
     # Development
     - pytest
