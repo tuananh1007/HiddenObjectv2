@@ -41,7 +41,7 @@ COMMON_ARGS=(
 )
 
 FLIR_HR_HINT="Build it with: python tools/prepare_flir_adas_thermal.py --flir-root datasets/FLIR_ADAS_v2 --out-root datasets_hr --height 373 --width 548"
-VMAMBA_HINT="ImageNet VMamba-Tiny weights. Without this file the backbone is randomly initialised. See the official VMamba repository."
+VMAMBA_HINT="ImageNet VMamba-Tiny weights. Training stops without this file. See the official VMamba repository."
 
 require_path logs/physics_pretrain_flir_combined/physics_encoder.pth "$HINT_PRETRAIN_FLIR_COMBINED"
 require_path pretrained/vmamba/vssmtiny_dp01_ckpt_epoch_292.pth "$VMAMBA_HINT"

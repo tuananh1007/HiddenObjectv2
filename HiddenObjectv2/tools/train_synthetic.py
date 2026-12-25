@@ -5,6 +5,8 @@ Supports two backbone options:
   --backbone stub        Lightweight 4-stage CNN (default, no extra deps)
   --backbone vmamba_tiny VMamba-Tiny (requires selective_scan CUDA ext)
   --backbone vmamba_small VMamba-Small
+  The VMamba backbones start from ImageNet weights under pretrained/vmamba/ and stop
+  with an error if these cannot be loaded; --random-backbone trains without them.
 
 Two-stage training (mirrors train.py but self-contained):
   Stage 1 — Physics pre-training:  PDE residual loss only, PhysicsEncoder only
@@ -126,7 +128,8 @@ except ImportError:
 # ===========================================================================
 
 @torch.no_grad()
-def _augment_thermal_view(thermal_seq: torch.Tensor, times: torch.Tensor = None):
+def _augment_thermal_view(thermal_seq: torch.Tensor, times: torch.Tensor = None,
+                          rgb: torch.Tensor = None):
     """
     Create a second augmented view of a thermal sequence for contrastive learning.
 
@@ -135,7 +138,8 @@ def _augment_thermal_view(thermal_seq: torch.Tensor, times: torch.Tensor = None)
          sensor noise variability across different LWIR cameras.
       2. Temporal jitter: randomly drop 1 interior frame and re-interpolate
          back to T frames, simulating different frame-rate captures.
-      3. Random horizontal flip (50% probability).
+      3. Random horizontal flip (50% probability), of the RGB image too if given:
+         the encoder sees both and they must show the same scene.
 
     These perturbations change *how* the sequence is captured but not the
     underlying thermophysical properties (alpha, k), so a species-agnostic
@@ -144,9 +148,12 @@ def _augment_thermal_view(thermal_seq: torch.Tensor, times: torch.Tensor = None)
     Args:
         thermal_seq: [B, T, H, W]  float32 thermal frames.
         times:       [B, T]        frame times (optional).
+        rgb:         [B, 3, H, W]  RGB image of the scene (optional).
     Returns:
-        augmented:   [B, T, H, W]  float32 second view; if times is given,
-        (augmented, times2) with the times of the augmented frames.
+        augmented:   [B, T, H, W]  float32 second view. With times or rgb, a tuple
+        (augmented, times2, rgb2) without the entries that were not given: times2
+        are the times of the augmented frames, rgb2 is the RGB image that belongs
+        to the second view.
     """
     B, T, H, W = thermal_seq.shape
     aug = thermal_seq.clone()
@@ -175,8 +182,11 @@ def _augment_thermal_view(thermal_seq: torch.Tensor, times: torch.Tensor = None)
     # 3. Random horizontal flip (same decision for all frames in the batch)
     if torch.rand(1).item() > 0.5:
         aug = aug.flip(dims=[-1])
+        if rgb is not None:
+            rgb = rgb.flip(dims=[-1])
 
-    return aug if times is None else (aug, times)
+    out = (aug,) + tuple(x for x in (times, rgb) if x is not None)
+    return out if len(out) > 1 else aug
 
 
 # ===========================================================================
@@ -230,6 +240,8 @@ def _build_vmamba(backbone_name: str, pretrained=None):
     """
     Build a VMamba backbone.  Returns (backbone, channels).
     channels = [C1, C2, C3, C4] finest→coarsest.
+    pretrained: True for the ImageNet weights (an error if they cannot be loaded), a
+                path for another file, None for random weights.
     """
     from models.encoders.dual_vmamba import vssm_tiny, vssm_small
     if backbone_name == 'vmamba_tiny':
@@ -274,10 +286,13 @@ class SyntheticModel(nn.Module):
         ablate_k: bool = False,       # Ablation: hold k_map = k_min constant
         thermal_encoder: str = 'per_frame',  # 'per_frame' | 'factored3d' | 'features'
         w_pde: float = 0.1,           # weight of the PDE loss in Stage 2
+        pretrained_backbone: bool = True,  # load ImageNet weights into a VMamba backbone
     ):
         # Every constructor argument, so that a checkpoint can rebuild this model
-        # (see build_model_from_checkpoint). Taken before any other local exists.
-        _args = {k: v for k, v in locals().items() if k not in ('self', '__class__')}
+        # (see build_model_from_checkpoint), except pretrained_backbone, which only says
+        # where the initial weights come from. Taken before any other local exists.
+        _args = {k: v for k, v in locals().items()
+                 if k not in ('self', '__class__', 'pretrained_backbone')}
         super().__init__()
         if temporal_pcaf and thermal_encoder == 'features':
             raise ValueError("temporal_pcaf needs per-frame features, which "
@@ -311,7 +326,8 @@ class SyntheticModel(nn.Module):
             self.backbone = StubBackbone(channels=self.STUB_CHANNELS)
             vis_channels = list(self.STUB_CHANNELS)   # finest→coarsest
         else:
-            self.backbone, vis_channels = _build_vmamba(backbone_type)
+            self.backbone, vis_channels = _build_vmamba(
+                backbone_type, pretrained=True if pretrained_backbone else None)
 
         self.vis_channels = vis_channels  # stored for parameter_groups
 
@@ -375,15 +391,18 @@ class SyntheticModel(nn.Module):
         return pde_loss, pde_dict
 
     def forward(self, rgb, thermal_seq, label=None, count_gt=None, T_amb=None,
-                thermal_seq2=None, times=None, times2=None):
+                thermal_seq2=None, times=None, times2=None, rgb2=None):
         """Stage 2: full forward with all losses (logits only if label is None).
 
         count_gt: [B] object counts; samples with a negative count (no count
                   available) are left out of both count losses.
         times:    [B, T] frame times in seconds; None means thermal_dt apart.
-        times2:   frame times of thermal_seq2; None means the same as times."""
+        times2:   frame times of thermal_seq2; None means the same as times.
+        rgb2:     RGB image aligned with thermal_seq2; None means rgb."""
         if times2 is None:
             times2 = times
+        if rgb2 is None:
+            rgb2 = rgb
         if self.temporal_pcaf:
             alpha_map, k_map, f_phy, f_phy_temporal = \
                 self.physics_encoder.forward_temporal(thermal_seq, rgb, times=times)
@@ -431,9 +450,9 @@ class SyntheticModel(nn.Module):
             with torch.no_grad():
                 if self.temporal_pcaf:
                     _, _, f_phy_k, _ = self.encoder_k.forward_temporal(
-                        thermal_seq2, rgb, times=times2)
+                        thermal_seq2, rgb2, times=times2)
                 else:
-                    _, _, f_phy_k = self.encoder_k(thermal_seq2, rgb, times=times2)
+                    _, _, f_phy_k = self.encoder_k(thermal_seq2, rgb2, times=times2)
                 k = F.adaptive_avg_pool2d(f_phy_k, 1).flatten(1)   # [B, D]
                 k = F.normalize(self.proj_k(k), dim=1)              # [B, P]
             # InfoNCE: pos = (q, k+), neg = queue
@@ -447,7 +466,7 @@ class SyntheticModel(nn.Module):
             self._moco_dequeue_enqueue(k)
         elif thermal_seq2 is not None and self.w_contrast > 0:
             # ── Original SimCLR path (legacy, B=2 regime) ───────────────────
-            _, _, f_phy2 = self.physics_encoder(thermal_seq2, rgb, times=times2)
+            _, _, f_phy2 = self.physics_encoder(thermal_seq2, rgb2, times=times2)
             z1 = F.adaptive_avg_pool2d(f_phy, 1).flatten(1)   # [B, D]
             z2 = F.adaptive_avg_pool2d(f_phy2, 1).flatten(1)  # [B, D]
             contrast_loss = self.contrastive_loss(z1, z2)
@@ -614,6 +633,9 @@ def build_model_from_checkpoint(ckpt, **overrides):
     Raises:
         RuntimeError if any weight is missing, unexpected or of another shape.
         Only the buffers of the loss modules and MoCo entries are exempt.
+
+    The ImageNet weights of a VMamba backbone are not needed: every backbone weight
+    comes from the checkpoint.
     """
     if isinstance(ckpt, (str, os.PathLike)):
         ckpt = torch.load(ckpt, map_location='cpu')
@@ -626,7 +648,8 @@ def build_model_from_checkpoint(ckpt, **overrides):
         state = ckpt
 
     defaults = {name: par.default for name, par in
-                inspect.signature(SyntheticModel.__init__).parameters.items() if name != 'self'}
+                inspect.signature(SyntheticModel.__init__).parameters.items()
+                if name not in ('self', 'pretrained_backbone')}
 
     overrides = {k: v for k, v in overrides.items() if v is not None}
     unknown = sorted(set(overrides) - set(defaults) - set(_CONFIG_EXTRAS))
@@ -682,7 +705,8 @@ def build_model_from_checkpoint(ckpt, **overrides):
             warnings.warn('build_model_from_checkpoint: the checkpoint has no model_config; '
                           'assuming ' + ', '.join(assumed), stacklevel=2)
 
-    model = SyntheticModel(**{k: v for k, v in config.items() if k not in _CONFIG_EXTRAS})
+    model = SyntheticModel(**{k: v for k, v in config.items() if k not in _CONFIG_EXTRAS},
+                           pretrained_backbone=False)
 
     model_sd = model.state_dict()
     exempt   = _LOSS_PREFIXES + _MOCO_PREFIXES
@@ -890,15 +914,16 @@ def train_stage2(model, loader, optimizer, device, epoch, num_epochs, log, scale
         if count_gt is not None:
             count_gt = count_gt.to(device, non_blocking=True)
 
-        # Generate augmented second thermal view for contrastive loss
-        therm2, times2 = _augment_thermal_view(therm, times) if use_contrast else (None, None)
+        # Generate augmented second view (thermal, times, RGB) for contrastive loss
+        therm2, times2, rgb2 = (_augment_thermal_view(therm, times, rgb) if use_contrast
+                                else (None, None, None))
 
         optimizer.zero_grad()
         if scaler is not None:
             with autocast():
                 loss, losses = model(rgb, therm, label=label, count_gt=count_gt,
                                      T_amb=T_amb, thermal_seq2=therm2,
-                                     times=times, times2=times2)
+                                     times=times, times2=times2, rgb2=rgb2)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -907,7 +932,7 @@ def train_stage2(model, loader, optimizer, device, epoch, num_epochs, log, scale
         else:
             loss, losses = model(rgb, therm, label=label, count_gt=count_gt,
                                  T_amb=T_amb, thermal_seq2=therm2,
-                                 times=times, times2=times2)
+                                 times=times, times2=times2, rgb2=rgb2)
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
@@ -1035,6 +1060,10 @@ def main():
     parser.add_argument('--backbone',       default='stub',
                         choices=['stub', 'vmamba_tiny', 'vmamba_small'],
                         help='Visual backbone (stub=lightweight CNN, vmamba_*=VMamba)')
+    parser.add_argument('--random-backbone', action='store_true',
+                        help='Start a vmamba_* backbone from random weights. Without this flag '
+                             'its ImageNet weights are loaded, and a file that is missing or '
+                             'does not fit is an error (the stub has no pretrained weights)')
     parser.add_argument('--stage1-epochs',  type=int, default=20)
     parser.add_argument('--stage2-epochs',  type=int, default=30)
     parser.add_argument('--batch-size',     type=int, default=2)
@@ -1113,6 +1142,13 @@ def main():
                      '--thermal-encoder features does not produce')
     if not args.thermal_dt > 0:
         parser.error('--thermal-dt must be positive')
+    # With both maps constant the PDE loss depends on no weight: Stage 1 cannot train anything.
+    skip_stage1 = args.ablate_alpha and args.ablate_k and not args.stage2_only
+    if skip_stage1 and args.stage1_only:
+        parser.error('--stage1-only cannot be combined with --ablate-alpha and --ablate-k '
+                     'together: with both maps constant, Stage 1 has nothing to train')
+    if skip_stage1:
+        args.stage1_epochs = 0
     data_dir_arg = args.data_dir      # as given, for model_config
 
     # Parse TTA scale list
@@ -1237,7 +1273,9 @@ def main():
     log.info('=' * 65)
     log.info('  HiddenObject — Synthetic Training  (+CountGuidedAttn)')
     log.info(f'  Device:       {device}')
-    log.info(f'  Backbone:     {args.backbone}')
+    log.info(f'  Backbone:     {args.backbone}'
+             + ('  (random weights: --random-backbone)'
+                if args.random_backbone and args.backbone != 'stub' else ''))
     log.info(f'  Data dir:     {args.data_dir}')
     log.info(f'  Train samples:{len(train_dataset)}  Val samples:{len(val_dataset)}'
              + (f'  Test samples:{len(test_dataset)}' if test_dataset is not None else ''))
@@ -1311,6 +1349,7 @@ def main():
         thermal_dt=args.thermal_dt,
         thermal_encoder=args.thermal_encoder,
         w_pde=args.w_pde,
+        pretrained_backbone=not args.random_backbone,
     ).to(device)
     # Stored in every checkpoint; read by build_model_from_checkpoint()
     ckpt_meta = {
@@ -1334,6 +1373,9 @@ def main():
         # modules keep their initialisation.
         _load_pretrained(model, ckpt, log, args.allow_partial_pretrain)
         log.info('    Weights loaded.\n')
+    elif skip_stage1:
+        log.info('--- Skipping Stage 1: --ablate-alpha and --ablate-k hold both maps constant, '
+                 'so the PDE loss has nothing to train ---\n')
     else:
         log.info('--- Stage 1: Physics Pre-Training ---')
         opt_s1 = torch.optim.AdamW(

@@ -3,21 +3,18 @@ Evaluation Script for Physics-Guided Hidden Object Detection
 
 Metrics computed:
 
-  Model-level (segmentation):
+  Segmentation:
     - mIoU  (standard semantic segmentation metric)
     - mAcc  (mean per-class accuracy)
     - Structure measure S_alpha  (spatial structural similarity)
-    - Enhanced alignment E_phi
     - Weighted F-measure F_beta^w
+    Pixels with the ignore label (config.background, 255) are left out of all of them.
 
-  Task-level (hidden fruit detection):
-    - Missed fruit count  (vs. RGB-only baseline)
-    - Detection lift      (increase in recall from physics guidance)
+  Counting:
     - Object count MAE    (mean absolute error of estimated vs. true count)
 
-  System-level:
-    - Inference latency   (ms per frame, for Jetson Orin deployment)
-    - Parameter count / FLOPs
+  Speed:
+    - Inference latency   (ms per frame)
 
 Usage:
     python eval.py --checkpoint logs/.../checkpoint/epoch-500.pth \
@@ -177,7 +174,8 @@ def load_weights(model, ckpt, allow_partial=False):
 # Structural / saliency metrics
 # ---------------------------------------------------------------------------
 
-def structure_measure(pred: np.ndarray, gt: np.ndarray, alpha: float = 0.5) -> float:
+def structure_measure(pred: np.ndarray, gt: np.ndarray, alpha: float = 0.5,
+                      valid: np.ndarray = None) -> float:
     """
     Structure measure S_alpha (Wang et al., 2017).
     Evaluates region-aware and object-aware structural similarity.
@@ -185,21 +183,29 @@ def structure_measure(pred: np.ndarray, gt: np.ndarray, alpha: float = 0.5) -> f
     Args:
         pred: [H, W] float in [0, 1]  (probability map or binary mask)
         gt:   [H, W] binary int {0, 1}
+        valid: [H, W] bool, True where the pixel is labelled (default: everywhere).
+               The other pixels are left out: means, deviations and the weight of each
+               quadrant are taken over its labelled pixels. At least one must be labelled.
     Returns:
         S_alpha scalar
     """
     gt = gt.astype(np.float32)
     pred = pred.astype(np.float32)
+    if valid is None or valid.all():
+        valid = None
+        inside = slice(None)            # every pixel, in the shape of the image
+    else:
+        inside = valid
 
-    y = gt.mean()
+    y = gt[inside].mean()
     if y == 0:
-        q = 1 - pred.mean()
+        q = 1 - pred[inside].mean()
     elif y == 1:
-        q = pred.mean()
+        q = pred[inside].mean()
     else:
         # Object-aware structural similarity
-        fg = pred[gt == 1]
-        bg = pred[gt == 0]
+        fg = pred[inside][gt[inside] == 1]
+        bg = pred[inside][gt[inside] == 0]
         o_fg = fg.mean() if len(fg) > 0 else 0.0
         o_bg = (1 - bg).mean() if len(bg) > 0 else 0.0
         o = y * o_fg + (1 - y) * o_bg
@@ -207,14 +213,18 @@ def structure_measure(pred: np.ndarray, gt: np.ndarray, alpha: float = 0.5) -> f
         # Region-aware structural similarity (quadrant-based)
         h, w = gt.shape
         ch, cw = h // 2, w // 2
-        q1 = _region_sim(pred[:ch, :cw], gt[:ch, :cw])
-        q2 = _region_sim(pred[:ch, cw:], gt[:ch, cw:])
-        q3 = _region_sim(pred[ch:, :cw], gt[ch:, :cw])
-        q4 = _region_sim(pred[ch:, cw:], gt[ch:, cw:])
-        q = alpha * o + (1 - alpha) * (q1 * cw/w * ch/h
-                                       + q2 * (w-cw)/w * ch/h
-                                       + q3 * cw/w * (h-ch)/h
-                                       + q4 * (w-cw)/w * (h-ch)/h)
+        quadrants = [(slice(None, ch), slice(None, cw)), (slice(None, ch), slice(cw, None)),
+                     (slice(ch, None), slice(None, cw)), (slice(ch, None), slice(cw, None))]
+        if valid is None:
+            q1, q2, q3, q4 = (_region_sim(pred[r], gt[r]) for r in quadrants)
+            region = (q1 * cw/w * ch/h
+                      + q2 * (w-cw)/w * ch/h
+                      + q3 * cw/w * (h-ch)/h
+                      + q4 * (w-cw)/w * (h-ch)/h)
+        else:
+            region = sum(_region_sim(pred[r][valid[r]], gt[r][valid[r]]) * valid[r].sum()
+                         for r in quadrants) / valid.sum()
+        q = alpha * o + (1 - alpha) * region
     return max(0.0, q)
 
 
@@ -231,15 +241,25 @@ def _region_sim(pred_r, gt_r):
     )
 
 
-def weighted_f_measure(pred: np.ndarray, gt: np.ndarray, beta2: float = 1.0) -> float:
-    """Weighted F-measure F_beta^w (Margolin et al., 2014)."""
+def weighted_f_measure(pred: np.ndarray, gt: np.ndarray, beta2: float = 1.0,
+                       valid: np.ndarray = None) -> float:
+    """
+    Weighted F-measure F_beta^w (Margolin et al., 2014).
+
+    valid: [H, W] bool, True where the pixel is labelled (default: everywhere). The other
+    pixels enter none of the sums; for the distance weights they count as outside the object.
+    """
     gt   = gt.astype(np.float32)
     pred = pred.astype(np.float32)
+    if valid is None:
+        valid = np.ones(gt.shape, dtype=bool)
+    gt = gt * valid
 
     # Compute pixel-wise weights based on distance to nearest boundary
     from scipy.ndimage import distance_transform_edt
     if gt.max() == 0:
-        return float(pred.min() == 0)
+        return float(pred[valid].min() == 0)
+    pred = pred * valid
 
     # Edge-weighted precision and recall
     dist = distance_transform_edt(gt)
@@ -410,10 +430,14 @@ def main():
             n_correct += correct
 
             # Binary fruit/background for saliency metrics
-            gt_bin   = (label_np > 0).astype(np.float32)
+            valid    = label_np != config.background      # the ignore label
+            gt_bin   = ((label_np > 0) & valid).astype(np.float32)
             pred_bin = (pred_cls > 0).astype(np.float32)
-            s_scores.append(structure_measure(pred_bin, gt_bin))
-            f_scores.append(weighted_f_measure(pred_bin, gt_bin))
+            if valid.any():
+                s_scores.append(structure_measure(pred_bin, gt_bin, valid=valid))
+                f_scores.append(weighted_f_measure(pred_bin, gt_bin, valid=valid))
+            else:
+                logger.warning(f'  {fn}: no labelled pixel, left out of the S and F scores')
 
             pred_counts.append(pred_cnt)
             gt_counts.append(float(count_np))

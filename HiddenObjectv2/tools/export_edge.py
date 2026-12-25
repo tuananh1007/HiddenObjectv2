@@ -502,7 +502,7 @@ def main():
         description='Export model for edge deployment with benchmarking')
     parser.add_argument('--checkpoint',  required=True)
     parser.add_argument('--backbone',    default='stub',
-                        choices=['stub', 'vmamba_tiny', 'vmamba_small', 'vmamba_base'])
+                        choices=['stub', 'vmamba_tiny', 'vmamba_small'])
     parser.add_argument('--data-dir',    default='datasets/KFuji_HiddenFruits_Ellipse')
     parser.add_argument('--img-h',       type=int, default=373)
     parser.add_argument('--img-w',       type=int, default=548)

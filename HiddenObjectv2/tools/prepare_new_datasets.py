@@ -167,6 +167,7 @@ def prepare_cart(raw_dir, dst_dir, num_frames=4):
 
     all_train = []
     all_test = []
+    n_positional = 0    # samples in neither list, split by their position instead
 
     for i, ann_fname in enumerate(ann_files):
         mask_name = ann_fname.replace('.png', '')
@@ -215,6 +216,7 @@ def prepare_cart(raw_dir, dst_dir, num_frames=4):
             all_test.append(name)
         else:
             # Default: 80/20 split
+            n_positional += 1
             if i < int(0.8 * n_total):
                 all_train.append(name)
             else:
@@ -232,6 +234,14 @@ def prepare_cart(raw_dir, dst_dir, num_frames=4):
 
     print(f'\n  CART ready: {dst_dir}/')
     print(f'  Train: {len(all_train)}  Test: {len(all_test)}')
+    if n_positional:
+        print(f'  WARNING: {n_positional} of {len(all_train) + len(all_test)} samples are in neither '
+              f'train.txt nor test.txt of {split_dir},\n'
+              '           so they were split by position: the first 80% of all file names to '
+              'train, the rest to test.\n'
+              '           Neighbouring frames of one flight may then be on both sides, and '
+              'the test score is optimistic.\n'
+              '           Run tools/prepare_cart.py first to use the split of the dataset.')
 
 
 # ---------------------------------------------------------------------------

@@ -113,7 +113,7 @@ def main():
     parser.add_argument('--img-h',      type=int, default=120)
     parser.add_argument('--img-w',      type=int, default=160)
     parser.add_argument('--backbone',   default='stub',
-                        choices=['stub', 'vmamba_tiny', 'vmamba_small', 'vmamba_base'])
+                        choices=['stub', 'vmamba_tiny', 'vmamba_small'])
     args = parser.parse_args()
 
     if not os.path.isabs(args.data_dir):

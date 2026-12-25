@@ -83,7 +83,9 @@ with Engine(custom_parser=parser) as engine:
     else:
         BatchNorm2d = nn.BatchNorm2d
     
-    model=segmodel(cfg=config, criterion=criterion, norm_layer=BatchNorm2d)
+    # A resumed run takes every weight from its checkpoint, so it does not need the ImageNet file.
+    model=segmodel(cfg=config, criterion=criterion, norm_layer=BatchNorm2d,
+                   load_backbone_weights=not engine.continue_state_object)
     
     # group weight and config optimizer
     base_lr = config.lr

@@ -2,6 +2,8 @@
 Detailed FLIR evaluation: per-class IoU, per-sample object IoU histogram,
 size-stratified analysis, and cross-material evaluation.
 
+Pixels labelled 255 are ignored.
+
 Produces a JSON report and prints a LaTeX-ready table.
 
 Usage:
@@ -32,13 +34,14 @@ from dataloader.thermal_sequence_dataset import (
     ThermalSequenceDataset, ThermalSequenceValPre,
 )
 from tools.inspect_checkpoint import load_model_for_eval
+from tools.metrics import IGNORE_LABEL
 
 MEAN = [0.485, 0.456, 0.406]
 STD  = [0.229, 0.224, 0.225]
 
 
 def compute_sample_iou(pred, label, cls=1):
-    p = (pred == cls)
+    p = (pred == cls) & (label != IGNORE_LABEL)
     g = (label == cls)
     inter = (p & g).sum()
     union = (p | g).sum()
@@ -61,6 +64,9 @@ def evaluate_detailed(model, dataset, data_dir, device):
         times = sample['times'].unsqueeze(0).to(device)
         lbl   = sample['label'].numpy().astype(np.uint8)
         lH, lW = lbl.shape
+        if (lbl == IGNORE_LABEL).all():
+            print(f'  {name}: no labelled pixel, left out')
+            continue
 
         seg_out = model(rgb, therm, times=times)
         if seg_out.shape[-2:] != (lH, lW):
@@ -162,7 +168,7 @@ def main():
     parser.add_argument('--data-dir',   required=True)
     parser.add_argument('--name',       default='FLIR Eval')
     parser.add_argument('--backbone',   default='vmamba_tiny',
-                        choices=['stub', 'vmamba_tiny', 'vmamba_small', 'vmamba_base'])
+                        choices=['stub', 'vmamba_tiny', 'vmamba_small'])
     parser.add_argument('--num-frames', type=int, default=4)
     parser.add_argument('--img-h',      type=int, default=373)
     parser.add_argument('--img-w',      type=int, default=548)

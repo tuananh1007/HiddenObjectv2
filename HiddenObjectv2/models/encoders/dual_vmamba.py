@@ -9,6 +9,7 @@ from ..net_utils import FeatureRectifyModule as FRM
 import math
 import time
 from engine.logger import get_logger
+from models.encoders.pretrained import resolve_weights
 from models.encoders.vmamba import Backbone_VSSM, CrossMambaFusionBlock, ConcatMambaFusionBlock
 
 logger = get_logger()
@@ -110,34 +111,38 @@ class RGBXTransformer(nn.Module):
         out = self.forward_features(x_rgb, x_e)
         return out
 
+# The three variants below take `pretrained`: True (default) loads the ImageNet file named in
+# the class, a path loads that file, None starts from random weights (for a model whose
+# weights come from a checkpoint). A file that cannot be loaded is an error.
+
 class vssm_tiny(RGBXTransformer):
-    def __init__(self, fuse_cfg=None, **kwargs):
+    def __init__(self, fuse_cfg=None, pretrained=True, **kwargs):
         super(vssm_tiny, self).__init__(
             depths=[2, 2, 9, 2], 
             dims=96,
-            pretrained='pretrained/vmamba/vssmtiny_dp01_ckpt_epoch_292.pth',
+            pretrained=resolve_weights(pretrained, 'pretrained/vmamba/vssmtiny_dp01_ckpt_epoch_292.pth'),
             mlp_ratio=0.0,
             downsample_version='v1',
             drop_path_rate=0.2,
         )
 
 class vssm_small(RGBXTransformer):
-    def __init__(self, fuse_cfg=None, **kwargs):
+    def __init__(self, fuse_cfg=None, pretrained=True, **kwargs):
         super(vssm_small, self).__init__(
             depths=[2, 2, 27, 2],
             dims=96,
-            pretrained='pretrained/vmamba/vssmsmall_dp03_ckpt_epoch_238.pth',
+            pretrained=resolve_weights(pretrained, 'pretrained/vmamba/vssmsmall_dp03_ckpt_epoch_238.pth'),
             mlp_ratio=0.0,
             downsample_version='v1',
             drop_path_rate=0.3,
         )
 
 class vssm_base(RGBXTransformer):
-    def __init__(self, fuse_cfg=None, **kwargs):
+    def __init__(self, fuse_cfg=None, pretrained=True, **kwargs):
         super(vssm_base, self).__init__(
             depths=[2, 2, 27, 2],
             dims=128,
-            pretrained='pretrained/vmamba/vssmbase_dp06_ckpt_epoch_241.pth',
+            pretrained=resolve_weights(pretrained, 'pretrained/vmamba/vssmbase_dp06_ckpt_epoch_241.pth'),
             mlp_ratio=0.0,
             downsample_version='v1',
             drop_path_rate=0.6, # VMamba-B with droppath 0.5 + no ema. VMamba-B* represents for VMamba-B with droppath 0.6 + ema

@@ -27,6 +27,7 @@ from dataloader.thermal_sequence_dataset import (
     ThermalSequenceDataset, ThermalSequenceValPre,
 )
 from tools.inspect_checkpoint import load_model_for_eval
+from tools.metrics import IGNORE_LABEL
 
 plt.rcParams.update({
     'font.family': 'DejaVu Sans',
@@ -68,8 +69,8 @@ def build_model(ckpt_path, backbone='vmamba_tiny', num_frames=4,
 
 
 def compute_iou(pred, gt, cls=1):
-    """Compute IoU for a single class."""
-    p = (pred == cls)
+    """Compute IoU for a single class (pixels labelled 255 are ignored)."""
+    p = (pred == cls) & (gt != IGNORE_LABEL)
     g = (gt == cls)
     inter = (p & g).sum()
     union = (p | g).sum()
@@ -93,6 +94,9 @@ def evaluate_all(model, dataset, device='cuda'):
         seg_out = model(rgb_t, therm_t, times=times_t)
         pred = torch.argmax(seg_out, dim=1).squeeze(0).cpu().numpy().astype(np.uint8)
         gt = sample['label'].numpy().astype(np.uint8)
+        if (gt == IGNORE_LABEL).all():
+            print(f'  {name}: no labelled pixel, left out')
+            continue
 
         obj_iou = compute_iou(pred, gt, cls=1)
         bg_iou = compute_iou(pred, gt, cls=0)
@@ -202,7 +206,7 @@ def make_failure_figure(results, dataset, data_dir, out_path,
         gt_only = gt_mask & ~pred_mask
         overlay_img[gt_only] = overlay_img[gt_only] * 0.4 + np.array([60, 255, 60]) * 0.6
         # Red for pred only (false positive)
-        pred_only = pred_mask & ~gt_mask
+        pred_only = pred_mask & (gt != 1) & (gt != IGNORE_LABEL)
         overlay_img[pred_only] = overlay_img[pred_only] * 0.4 + np.array([255, 60, 60]) * 0.6
         # Yellow for overlap (true positive)
         overlap = gt_mask & pred_mask
@@ -211,7 +215,7 @@ def make_failure_figure(results, dataset, data_dir, out_path,
 
         axes[i, 0].imshow(rgb_disp, aspect='auto')
         axes[i, 1].imshow(t0_norm, cmap='inferno', aspect='auto')
-        axes[i, 2].imshow(gt, cmap=MASK_CMAP, vmin=0, vmax=1, aspect='auto')
+        axes[i, 2].imshow(np.ma.masked_equal(gt, IGNORE_LABEL), cmap=MASK_CMAP, vmin=0, vmax=1, aspect='auto')
         axes[i, 3].imshow(pred, cmap=MASK_CMAP, vmin=0, vmax=1, aspect='auto')
         axes[i, 4].imshow(overlay_img, aspect='auto')
 

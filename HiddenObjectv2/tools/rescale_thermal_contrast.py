@@ -59,14 +59,16 @@ def rescale_thermal(src_dir, dst_dir, scale, noise_std, seed):
     if missing:
         print(f'  Not in the source, so not linked: {", ".join(missing)}')
 
-    # Symlink any split directories
+    # Symlink any split directories, after removing the links of an earlier run: the source
+    # may no longer have those folders
+    for item in os.listdir(dst_dir):
+        if item.startswith('splits_') and os.path.islink(os.path.join(dst_dir, item)):
+            os.remove(os.path.join(dst_dir, item))
     for item in os.listdir(src_dir):
         if item.startswith('splits_'):
             src_path = os.path.join(os.path.abspath(src_dir), item)
             dst_path = os.path.join(dst_dir, item)
-            if os.path.islink(dst_path):
-                os.remove(dst_path)
-            elif os.path.exists(dst_path):
+            if os.path.exists(dst_path):      # a real folder, not a link of this tool
                 continue
             os.symlink(src_path, dst_path)
 

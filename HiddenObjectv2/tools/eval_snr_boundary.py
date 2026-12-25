@@ -5,7 +5,7 @@ For each test sample, computes the thermal SNR (signal-to-noise ratio) as:
     SNR = |mean(T_object) - mean(T_background)| / noise_std
 
 Then bins samples by SNR and reports mIoU and detection rate per bin,
-empirically validating Proposition 1's identifiability condition.
+empirically validating Proposition 1's identifiability condition. Pixels labelled 255 are ignored.
 
 Usage:
     python tools/eval_snr_boundary.py \
@@ -33,6 +33,7 @@ from dataloader.thermal_sequence_dataset import (
     ThermalSequenceDataset, ThermalSequenceValPre,
 )
 from tools.inspect_checkpoint import load_model_for_eval
+from tools.metrics import IGNORE_LABEL
 
 
 def compute_sample_snr(thermal_npy, label_npy, noise_std=0.3):
@@ -48,7 +49,7 @@ def compute_sample_snr(thermal_npy, label_npy, noise_std=0.3):
     else:
         t_mean = thermal_npy
 
-    fg = label_npy > 0
+    fg = (label_npy > 0) & (label_npy != IGNORE_LABEL)
     bg = label_npy == 0
 
     if not fg.any() or not bg.any():
@@ -72,6 +73,10 @@ def evaluate_with_snr(model, val_dataset, data_dir, device, noise_std=0.3):
         times = sample['times'].unsqueeze(0).to(device)
         lbl   = sample['label'].numpy()
         lH, lW = lbl.shape
+        labelled = lbl != IGNORE_LABEL
+        if not labelled.any():
+            print(f'  {sample["fn"]}: no labelled pixel, left out')
+            continue
 
         # Forward pass
         with torch.backends.cudnn.flags(benchmark=False):
@@ -100,7 +105,7 @@ def evaluate_with_snr(model, val_dataset, data_dir, device, noise_std=0.3):
         for c in range(2):
             tp_c = np.sum((pred == c) & (lbl == c))
             fn_c = np.sum((pred != c) & (lbl == c))
-            fp_c = np.sum((pred == c) & (lbl != c))
+            fp_c = np.sum((pred == c) & (lbl != c) & labelled)
             d = tp_c + fn_c + fp_c
             ious.append(tp_c / d if d > 0 else float('nan'))
         miou = float(np.nanmean(ious))
@@ -128,7 +133,7 @@ def evaluate_with_snr(model, val_dataset, data_dir, device, noise_std=0.3):
             'obj_iou': obj_iou,
             'miou': miou,
             'detected': bool(detected),
-            'fg_fraction': float(fg.sum()) / fg.size if fg.size > 0 else 0,
+            'fg_fraction': float(fg.sum()) / int(labelled.sum()),
         })
 
         if (i + 1) % 50 == 0:
@@ -188,7 +193,7 @@ def main():
     parser.add_argument('--img-h',      type=int, default=373)
     parser.add_argument('--img-w',      type=int, default=548)
     parser.add_argument('--backbone',   default='vmamba_tiny',
-                        choices=['stub', 'vmamba_tiny', 'vmamba_small', 'vmamba_base'])
+                        choices=['stub', 'vmamba_tiny', 'vmamba_small'])
     parser.add_argument('--noise-std',  type=float, default=0.3,
                         help='Assumed sensor noise std (°C) for SNR computation')
     parser.add_argument('--n-bins',     type=int, default=5)

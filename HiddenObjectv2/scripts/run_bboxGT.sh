@@ -36,7 +36,7 @@ require_path datasets/KFuji_HiddenFruits_BBox \
 require_path logs/physics_pretrain_combined/physics_encoder.pth "$HINT_PRETRAIN_COMBINED"
 require_path logs/physics_pretrain_flir_combined/physics_encoder.pth "$HINT_PRETRAIN_FLIR_COMBINED"
 require_path pretrained/vmamba/vssmtiny_dp01_ckpt_epoch_292.pth \
-    "ImageNet VMamba-Tiny weights. Without this file the backbone is randomly initialised."
+    "ImageNet VMamba-Tiny weights. Training stops without this file."
 preflight_done
 
 run_exp() {

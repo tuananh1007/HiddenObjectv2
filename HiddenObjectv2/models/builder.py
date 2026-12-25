@@ -62,9 +62,12 @@ from losses.physics_loss import PDEResidualLoss, ContrastiveThermalLoss
 # Helper: build VMamba visual backbone
 # ---------------------------------------------------------------------------
 
-def _build_v1_backbone(backbone_name: str, pretrained: str = None):
+def _build_v1_backbone(backbone_name: str, pretrained=None):
     """
     Instantiate a VMamba dual-stream encoder.
+
+    pretrained: True for the ImageNet weights of the variant, a path for another file,
+                None for random weights. Weights that cannot be loaded are an error.
 
     Returns (backbone, channels) where channels = [C1, C2, C3, C4].
     """
@@ -92,9 +95,14 @@ class HiddenObjectsTask2(nn.Module):
         cfg: EasyDict configuration (see configs/config_hiddenfruits.py).
         criterion: Segmentation loss function.
         norm_layer: Normalization layer class.
+        load_backbone_weights: Load pretrained weights into the backbone: the file
+                    cfg.pretrained_model if set, else the ImageNet weights of the variant;
+                    RuntimeError if they cannot be loaded. train.py sets it for a new run.
+                    Off by default, for a model whose weights come from a checkpoint.
     """
 
-    def __init__(self, cfg, criterion=None, norm_layer=nn.BatchNorm2d):
+    def __init__(self, cfg, criterion=None, norm_layer=nn.BatchNorm2d,
+                 load_backbone_weights=False):
         super().__init__()
 
         self.cfg        = cfg
@@ -121,7 +129,9 @@ class HiddenObjectsTask2(nn.Module):
         # Processes RGB + single thermal frame (or mean frame) for appearance
         # ------------------------------------------------------------------
         self.backbone, self.vis_channels = _build_v1_backbone(
-            cfg.backbone, pretrained=getattr(cfg, 'pretrained_model', None)
+            cfg.backbone,
+            pretrained=(getattr(cfg, 'pretrained_model', None) or True)
+            if load_backbone_weights else None,
         )
         # vis_channels: list of [C1, C2, C3, C4] at strides [4, 8, 16, 32]
 
@@ -491,9 +501,16 @@ class EncoderDecoder(nn.Module):
     """
     HiddenObjectv1 baseline: standard dual-stream encoder + segmentation decoder.
     No physics-guided components.  Used for IJCV baseline comparison.
+
+    load_backbone_weights: load the ImageNet weights of a VMamba backbone (an error if that
+        fails). None means only if a criterion is given: v1_train.py passes one, while the
+        evaluation scripts pass none and load a complete checkpoint afterwards.
     """
-    def __init__(self, cfg=None, criterion=None, norm_layer=nn.BatchNorm2d):
+    def __init__(self, cfg=None, criterion=None, norm_layer=nn.BatchNorm2d,
+                 load_backbone_weights=None):
         super(EncoderDecoder, self).__init__()
+        if load_backbone_weights is None:
+            load_backbone_weights = criterion is not None
         if criterion is None:
             criterion = nn.CrossEntropyLoss(reduction='mean', ignore_index=255)
         self.channels = [64, 128, 320, 512]
@@ -534,17 +551,17 @@ class EncoderDecoder(nn.Module):
             _v1_logger.info('Using backbone: V-MAMBA')
             self.channels = [96, 192, 384, 768]
             from .encoders.dual_vmamba import vssm_tiny as backbone
-            self.backbone = backbone()
+            self.backbone = backbone(pretrained=load_backbone_weights)
         elif cfg.backbone == 'v1_small':
             _v1_logger.info('Using backbone: V-MAMBA')
             self.channels = [96, 192, 384, 768]
             from .encoders.dual_vmamba import vssm_small as backbone
-            self.backbone = backbone()
+            self.backbone = backbone(pretrained=load_backbone_weights)
         elif cfg.backbone == 'v1_base':
             _v1_logger.info('Using backbone: V-MAMBA')
             self.channels = [128, 256, 512, 1024]
             from .encoders.dual_vmamba import vssm_base as backbone
-            self.backbone = backbone()
+            self.backbone = backbone(pretrained=load_backbone_weights)
         else:
             _v1_logger.info('Using backbone: Segformer-B2')
             from .encoders.dual_segformer import mit_b2 as backbone

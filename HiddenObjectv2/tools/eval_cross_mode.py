@@ -2,10 +2,10 @@
 Cross-mode evaluation: heat-pulse vs. passive comparison.
 
 Loads a trained checkpoint (from train_synthetic.py) and evaluates it on any
-dataset directory, then prints per-class IoU and mIoU.  Designed for the
-four-cell cross-evaluation matrix:
+dataset directory, then prints per-class IoU and mIoU (pixels labelled 255 are
+ignored).  Designed for the four-cell cross-evaluation matrix:
 
-    Train mode  \  Eval mode │  heat_pulse  │   passive
+    Train mode  \\  Eval mode │  heat_pulse  │   passive
     ────────────────────────────────────────────────────
     heat_pulse               │   same-mode  │ cross-mode
     passive                  │ cross-mode   │  same-mode
@@ -45,6 +45,7 @@ from dataloader.thermal_sequence_dataset import (
     ThermalSequenceValPre,
 )
 from tools.inspect_checkpoint import load_model_for_eval
+from tools.metrics import IGNORE_LABEL
 
 # Import compute_miou from train_synthetic without running main()
 import importlib.util
@@ -118,16 +119,10 @@ def evaluate(model, dataset, device, num_classes=2):
     preds  = np.concatenate(all_preds)
     labels = np.concatenate(all_labels)
 
-    miou   = compute_miou(preds, labels, num_classes)
-
-    per_cls = {}
+    miou, ious = compute_miou(preds, labels, num_classes, return_per_class=True)
     names = ['background', 'fruit']
-    for c in range(num_classes):
-        tp = np.sum((preds == c) & (labels == c))
-        fn = np.sum((preds != c) & (labels == c))
-        fp = np.sum((preds == c) & (labels != c))
-        denom = tp + fn + fp
-        per_cls[names[c]] = tp / denom if denom > 0 else 0.0
+    # A class that is neither labelled nor predicted is reported as 0
+    per_cls = {names[c]: 0.0 if np.isnan(ious[c]) else ious[c] for c in range(num_classes)}
 
     return miou, per_cls
 
@@ -161,7 +156,8 @@ def _thermal_contrast_stats(data_dir, num_frames=4):
         if not (os.path.exists(npy) and os.path.exists(lbl)):
             continue
         seq = np.load(npy)                         # [T, H, W]
-        mask = np.array(_PIL.open(lbl).convert('L')) > 0   # fruit pixels
+        label = np.array(_PIL.open(lbl).convert('L'))
+        mask = (label > 0) & (label != IGNORE_LABEL)       # fruit pixels
 
         if mask.sum() == 0:
             continue
@@ -169,7 +165,7 @@ def _thermal_contrast_stats(data_dir, num_frames=4):
         for frame_idx, dt_list in [(0, dt0_list), (-1, dtL_list)]:
             frame = seq[frame_idx]
             T_fruit = frame[mask].mean()
-            T_bg    = frame[~mask].mean()
+            T_bg    = frame[label == 0].mean()
             dt_list.append(T_fruit - T_bg)
 
     mean_dt0 = float(np.mean(dt0_list)) if dt0_list else float('nan')
@@ -195,7 +191,7 @@ def main():
     parser.add_argument('--img-h',      type=int, default=120)
     parser.add_argument('--img-w',      type=int, default=160)
     parser.add_argument('--backbone',   default='stub',
-                        choices=['stub', 'vmamba_tiny', 'vmamba_small', 'vmamba_base'])
+                        choices=['stub', 'vmamba_tiny', 'vmamba_small'])
 
     # Full 2×2 comparison mode
     parser.add_argument('--compare',   action='store_true',
@@ -278,7 +274,7 @@ def main():
         print('╔══════════════════════════════════════════════════════════════╗')
         print('║         2×2 Cross-Mode Evaluation Matrix (mIoU)             ║')
         print('╠══════════════════════╦═══════════════╦══════════════════════╣')
-        print('║  Train \ Eval        ║  HeatPulse    ║  Passive             ║')
+        print('║  Train \\ Eval        ║  HeatPulse    ║  Passive             ║')
         print('╠══════════════════════╬═══════════════╬══════════════════════╣')
         hp_hp = results['hp_on_hp'][0]
         hp_pa = results['hp_on_pa'][0]

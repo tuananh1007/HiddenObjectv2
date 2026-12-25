@@ -56,7 +56,7 @@ case "$TARGET" in
         ;;
 esac
 require_path pretrained/vmamba/vssmtiny_dp01_ckpt_epoch_292.pth \
-    "ImageNet VMamba-Tiny weights. Without this file the backbone is randomly initialised. See the official VMamba repository."
+    "ImageNet VMamba-Tiny weights. Training stops without this file. See the official VMamba repository."
 preflight_done
 
 echo "============================================================"

@@ -34,6 +34,7 @@ from dataloader.thermal_sequence_dataset import (
     ThermalSequenceDataset, ThermalSequenceValPre,
 )
 from tools.inspect_checkpoint import load_model_for_eval
+from tools.metrics import IGNORE_LABEL
 
 plt.rcParams.update({
     'font.family': 'DejaVu Sans',
@@ -143,7 +144,8 @@ def visualize_grid(samples_data, out_path, title='Physics Parameter Maps'):
         axes[i, 1].imshow(t0_norm, cmap='inferno')
         im_a = axes[i, 2].imshow(alpha, cmap='viridis', vmin=alpha_vmin, vmax=alpha_vmax)
         im_k = axes[i, 3].imshow(k_map, cmap='plasma', vmin=k_vmin, vmax=k_vmax)
-        axes[i, 4].imshow(gt, cmap=MASK_CMAP, vmin=0, vmax=1)
+        # Ignored pixels (label 255) stay blank
+        axes[i, 4].imshow(np.ma.masked_equal(gt, IGNORE_LABEL), cmap=MASK_CMAP, vmin=0, vmax=1)
         if has_pred:
             axes[i, 5].imshow(pred, cmap=MASK_CMAP, vmin=0, vmax=1)
 

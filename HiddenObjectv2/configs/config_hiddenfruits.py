@@ -95,7 +95,8 @@ C.thermal_dx = 1.0      # spatial resolution scale (normalized; set to physical
 
 # HiddenObjectv1 VMamba (Task 1 baseline)
 C.backbone = 'v1_small'              # v1_tiny / v1_small / v1_base
-C.pretrained_model = None            # path to pretrained HiddenObjectv1 weights if available
+C.pretrained_model = None            # ImageNet weights file for the backbone; None = the default
+                                     # file of the variant under pretrained/vmamba/
 
 # Physics encoder
 C.physics_hidden_dim = 64            # intermediate channel dim inside PhysicsEncoder

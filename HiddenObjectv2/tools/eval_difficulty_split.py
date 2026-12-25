@@ -14,6 +14,8 @@ Steps:
   5. Compute model mIoU on Easy / Hard subsets separately
   6. Print comparison table
 
+Pixels labelled 255 are ignored; every other non-zero label counts as fruit.
+
 Usage (from Code/HiddenObjectv2/):
     conda run -n hiddenfruit python tools/eval_difficulty_split.py \
         --data-dir datasets/KFuji_HiddenFruits \
@@ -32,11 +34,13 @@ _HERE = osp.dirname(osp.abspath(__file__))
 _ROOT = osp.abspath(osp.join(_HERE, '..'))
 sys.path.insert(0, _ROOT)
 
+from tools.metrics import IGNORE_LABEL
+
 
 # ── Trivial baseline helpers (reused from eval_trivial_baseline.py) ──────
 
 def load_sample(data_dir, name):
-    """Load thermal frames 0 & last + binary label for a single sample."""
+    """Load thermal frames 0 & last + label (0, 1 or 255) for a single sample."""
     therm_path = osp.join(data_dir, 'Thermal', f'{name}.npy')
     thermal = np.load(therm_path, mmap_mode='r')  # [T, H, W]
     frame0 = thermal[0].copy()
@@ -44,13 +48,15 @@ def load_sample(data_dir, name):
 
     label_path = osp.join(data_dir, 'Label', f'{name}.png')
     label = np.array(Image.open(label_path).convert('L'), dtype=np.int32)
-    label = (label > 0).astype(np.int32)
+    label = np.where(label == IGNORE_LABEL, IGNORE_LABEL, label > 0).astype(np.int32)
 
     return frame0, frame_last, label
 
 
 def compute_iou_per_class(preds, labels, num_classes=2):
-    """Returns (mIoU, [IoU_bg, IoU_fruit])."""
+    """Returns (mIoU, [IoU_bg, IoU_fruit]); pixels labelled 255 are ignored."""
+    keep = labels != IGNORE_LABEL
+    preds, labels = preds[keep], labels[keep]
     ious = []
     for c in range(num_classes):
         tp = np.sum((preds == c) & (labels == c))
@@ -64,6 +70,8 @@ def compute_iou_per_class(preds, labels, num_classes=2):
 
 def sweep_global_threshold(all_cooling_flat, all_labels_flat, n_steps=500):
     """Find oracle-optimal global threshold on concatenated pixels."""
+    keep = all_labels_flat != IGNORE_LABEL
+    all_cooling_flat, all_labels_flat = all_cooling_flat[keep], all_labels_flat[keep]
     sig_min = float(np.min(all_cooling_flat))
     sig_max = float(np.max(all_cooling_flat))
     thresholds = np.linspace(sig_min, sig_max, n_steps)
@@ -257,6 +265,9 @@ def main():
 
     for i, name in enumerate(names):
         frame0, frame_last, label = load_sample(args.data_dir, name)
+        if (label == IGNORE_LABEL).all():
+            print(f'  {name}: no labelled pixel, left out')
+            continue
         cooling = frame0 - frame_last
         per_image[name] = (cooling, label)
         all_cooling_flat.append(cooling.ravel())
@@ -264,6 +275,7 @@ def main():
         if (i + 1) % 100 == 0:
             print(f'  {i + 1}/{len(names)} loaded...')
 
+    names = [n for n in names if n in per_image]
     all_cooling_flat = np.concatenate(all_cooling_flat)
     all_labels_flat = np.concatenate(all_labels_flat)
     print(f'  {len(names)} samples, {len(all_cooling_flat):,} pixels total')
@@ -322,7 +334,7 @@ def main():
     print('  10 hardest images (lowest baseline mIoU):')
     for name in sorted_names[:10]:
         cooling, label = per_image[name]
-        fg_pct = np.mean(label > 0) * 100
+        fg_pct = np.mean(label[label != IGNORE_LABEL] > 0) * 100
         print(f'    {name:40s}  mIoU={per_image_miou[name]*100:6.2f}%  '
               f'fg={fg_pct:.1f}%')
     print()

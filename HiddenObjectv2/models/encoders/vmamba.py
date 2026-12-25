@@ -13,6 +13,7 @@ import torch.utils.checkpoint as checkpoint
 from einops import rearrange, repeat
 from timm.models.layers import DropPath, trunc_normal_
 from fvcore.nn import FlopCountAnalysis, flop_count_str, flop_count, parameter_count
+from models.encoders.pretrained import load_pretrained_weights
 DropPath.__repr__ = lambda self: f"timm.DropPath({self.drop_prob})"
 
 # import mamba_ssm.selective_scan_fn (in which causal_conv1d is needed)
@@ -2205,14 +2206,10 @@ class Backbone_VSSM(VSSM):
         if ckpt is None:
             return
         
-        try:
-            _ckpt = torch.load(open(ckpt, "rb"), map_location=torch.device("cpu"))
-            print(f"Successfully load ckpt {ckpt}")
-            # print(f"ckpt keys: {_ckpt['model'].keys()}")
-            incompatibleKeys = self.load_state_dict(_ckpt[key], strict=False)
-            print('incompatible:', incompatibleKeys)        
-        except Exception as e:
-            print(f"Failed loading checkpoint form {ckpt}: {e}")
+        # An ImageNet classifier has no output norms, and its classification head is not
+        # used here. (_load_from_state_dict renames the keys of older files first.)
+        load_pretrained_weights(self, ckpt, key=key,
+                                new_prefixes=('outnorm',), unused_prefixes=('classifier.',))
 
     def forward(self, x):
         def layer_forward(l, x):

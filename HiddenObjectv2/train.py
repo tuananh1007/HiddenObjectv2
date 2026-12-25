@@ -79,6 +79,10 @@ parser.add_argument('--ablate_alpha', action='store_true',
                     help='Ablation: replace learned alpha_map with constant alpha_min')
 parser.add_argument('--ablate_k',     action='store_true',
                     help='Ablation: replace learned k_map with constant k_min')
+parser.add_argument('--random_backbone', action='store_true',
+                    help='Start the VMamba backbone from random weights. Without this flag its '
+                         'pretrained weights are loaded, and a file that is missing or does '
+                         'not fit is an error')
 logger = get_logger()
 
 os.environ['MASTER_PORT'] = '16006'
@@ -109,6 +113,18 @@ def average_gradients(params, world_size):
         n = g.numel()
         g.copy_(flat[offset:offset + n].view_as(g))
         offset += n
+
+
+def logged_values(engine, *losses):
+    """
+    The given scalar losses as floats, averaged over the processes. For logging only: the
+    tensors are detached, so the gradients do not depend on this call. Every process must
+    call it with the same number of losses.
+    """
+    values = torch.stack([loss.detach().float() for loss in losses])
+    if engine.distributed:
+        values = all_reduce_tensor(values, world_size=engine.world_size)
+    return values.tolist()
 
 
 # ---------------------------------------------------------------------------
@@ -231,11 +247,18 @@ with Engine(custom_parser=parser) as engine:
 
     if engine.distributed:
         norm_layer = nn.SyncBatchNorm
+        logger.info(
+            f'{engine.world_size} processes: config.batch_size={config.batch_size} is the batch '
+            f'size of each process (effective batch size '
+            f'{config.batch_size * engine.world_size}), and BatchNorm statistics are computed '
+            f'per process: SyncBatchNorm is selected but no layer of the model uses it.')
     else:
         norm_layer = nn.BatchNorm2d
 
+    # A resumed run takes every weight from its checkpoint
     model = HiddenObjectsTask2(
-        cfg=config, criterion=criterion, norm_layer=norm_layer
+        cfg=config, criterion=criterion, norm_layer=norm_layer,
+        load_backbone_weights=not (args.random_backbone or engine.continue_state_object),
     )
 
     # -----------------------------------------------------------------------
@@ -260,7 +283,9 @@ with Engine(custom_parser=parser) as engine:
     # Stage 2: Stage 1 is skipped, and the checkpoint is restored further down, once the
     # Stage 2 optimizer whose state it holds has been created.
     resuming = bool(engine.continue_state_object)
-    stage1_epochs_to_run = 0 if resuming else config.stage1_epochs
+    # With both maps constant the PDE loss depends on no weight, so Stage 1 cannot train.
+    both_ablated = config.ablate_alpha and config.ablate_k
+    stage1_epochs_to_run = 0 if resuming or both_ablated else config.stage1_epochs
 
     # -----------------------------------------------------------------------
     # Stage 1: Self-supervised physics pre-training
@@ -270,6 +295,9 @@ with Engine(custom_parser=parser) as engine:
     logger.info('Stage 1: Self-supervised Physics Pre-Training')
     if resuming:
         logger.info(f'  Skipped: resuming from {engine.continue_state_object}')
+    elif both_ablated:
+        logger.info('  Skipped: --ablate_alpha and --ablate_k hold both maps constant, so the '
+                    'PDE loss has nothing to train.')
     else:
         logger.info(f'  Epochs: {config.stage1_epochs}')
         logger.info(f'  Only PhysicsEncoder is trained (backbone frozen).')
@@ -345,16 +373,17 @@ with Engine(custom_parser=parser) as engine:
             torch.nn.utils.clip_grad_norm_(phy_params, max_norm=1.0)
             optimizer_s1.step()
 
-            sum_pde += pde_loss.item()
+            pde_value, = logged_values(engine, pde_loss)
+            sum_pde += pde_value
             pbar.set_description(
                 f'Stage1 {epoch}/{config.stage1_epochs} '
-                f'pde={pde_loss.item():.4f} avg={sum_pde/(idx+1):.4f} lr={lr_now:.2e}'
+                f'pde={pde_value:.4f} avg={sum_pde/(idx+1):.4f} lr={lr_now:.2e}'
             )
 
         if tb and ((engine.distributed and engine.local_rank == 0) or not engine.distributed):
             tb.add_scalar('stage1/pde_loss', sum_pde / config.niters_per_epoch, epoch)
 
-    if not resuming:
+    if not (resuming or both_ablated):
         logger.info('Stage 1 complete.')
 
     # -----------------------------------------------------------------------
@@ -498,11 +527,8 @@ with Engine(custom_parser=parser) as engine:
             # the gradients over the processes. The mean loss over the processes is for
             # logging only; backpropagating through it would divide every gradient by
             # world_size on top of that average.
-            if engine.distributed:
-                loss_value = all_reduce_tensor(
-                    total_loss.detach(), world_size=engine.world_size).item()
-            else:
-                loss_value = total_loss.item()
+            loss_value, seg_value, pde_value = logged_values(
+                engine, total_loss, losses['seg'], losses['pde'])
 
             optimizer.zero_grad()
             total_loss.backward()
@@ -512,14 +538,14 @@ with Engine(custom_parser=parser) as engine:
             optimizer.step()
 
             sum_total += loss_value
-            sum_seg   += losses['seg'].item()
-            sum_pde   += losses['pde'].item()
+            sum_seg   += seg_value
+            sum_pde   += pde_value
 
             pbar.set_description(
                 f'S2 {epoch}/{stage2_epochs} '
                 f'loss={loss_value:.3f} '
-                f'seg={losses["seg"].item():.3f} '
-                f'pde={losses["pde"].item():.4f} '
+                f'seg={seg_value:.3f} '
+                f'pde={pde_value:.4f} '
                 f'lr={lr_now:.2e}'
             )
 

@@ -61,10 +61,12 @@ def parse_train_log(log_dir):
                 has_val = True
 
             # Look for best mIoU
-            m = re.search(r'[Bb]est.*?mIoU[:\s=]+([0-9.]+)', line)
+            # The trainers write a fraction with four decimals, up to 1.0000. Older logs may
+            # hold a percentage: any value above 1, or one followed by a percent sign.
+            m = re.search(r'[Bb]est.*?mIoU[:\s=]+([0-9.]+)(\s*%)?', line)
             if m:
                 val = float(m.group(1))
-                if val < 1.0:
+                if val <= 1.0 and not m.group(2):
                     val *= 100  # convert to percentage
                 best = val
 

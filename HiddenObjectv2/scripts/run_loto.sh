@@ -51,8 +51,17 @@ require_path datasets/KFuji_HiddenFruits \
     "'True GT' variant. The release does not record how it was built: tools/prepare_kfuji.py offers only box and ellipse masks."
 require_path "$PRETRAIN_CKPT" "$HINT_PRETRAIN_FLIR_COMBINED"
 require_path pretrained/vmamba/vssmtiny_dp01_ckpt_epoch_292.pth \
-    "ImageNet VMamba-Tiny weights. Without this file the backbone is randomly initialised."
+    "ImageNet VMamba-Tiny weights. Training stops without this file."
 preflight_done
+
+# The trainer selects best.pth on <data-dir>/val.txt when that file exists. Here it would do
+# so for every fold, and the file can hold images of the tree that the fold holds out.
+if [ -e "$DATA_DIR/val.txt" ]; then
+    echo "ERROR: $DATA_DIR/val.txt exists. Every fold would select its checkpoint on it," >&2
+    echo "       and it can hold images of the tree that the fold holds out." >&2
+    echo "       Move the file away, or prepare the folder without --val-split." >&2
+    exit 1
+fi
 
 # ── Generate LOTO splits (idempotent) ──
 "$PY" tools/make_loto_splits.py --data-dir "$DATA_DIR"

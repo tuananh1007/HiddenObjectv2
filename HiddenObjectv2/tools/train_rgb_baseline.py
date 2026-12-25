@@ -13,6 +13,12 @@ Architectures:
 Both architectures use the same encoder design as StubBackbone but with
 3-channel RGB-only input (no thermal concatenation).
 
+Splits, as in train_synthetic.py: <data-dir>/train.txt, val.txt (optional) and test.txt.
+  With a validation file (--val-file, or <data-dir>/val.txt if it exists), best.pth is the
+  checkpoint with the highest validation mIoU, and it is scored once on the test file after
+  training ("Test mIoU"). Without one, the test file selects the checkpoint, as in earlier
+  versions; the reported score is then biased upwards and a warning says so.
+
 Usage:
     # U-Net on occluded-RGB dataset
     python tools/train_rgb_baseline.py \\
@@ -290,7 +296,10 @@ class RGBDeepLabV3Plus(nn.Module):
 # Metrics
 # ===========================================================================
 
-def compute_miou(preds: np.ndarray, labels: np.ndarray, num_classes: int) -> float:
+def compute_miou(preds: np.ndarray, labels: np.ndarray, num_classes: int,
+                 return_per_class: bool = False):
+    """Mean IoU over the classes that occur (ignores 255); with return_per_class,
+    (mIoU, [IoU per class]) with NaN for a class that does not occur."""
     mask   = labels != 255
     preds  = preds[mask]
     labels = labels[mask]
@@ -302,7 +311,11 @@ def compute_miou(preds: np.ndarray, labels: np.ndarray, num_classes: int) -> flo
         denom = tp + fn + fp
         if denom > 0:
             ious.append(tp / denom)
-    return float(np.mean(ious)) if ious else 0.0
+        else:
+            ious.append(float('nan'))
+    valid = [v for v in ious if not np.isnan(v)]
+    miou  = float(np.mean(valid)) if valid else 0.0
+    return (miou, ious) if return_per_class else miou
 
 
 # ===========================================================================
@@ -358,7 +371,8 @@ def train_epoch(model, loader, optimizer, device, epoch, num_epochs, log):
 
 
 @torch.no_grad()
-def validate(model, val_dataset, device, num_classes, log):
+def validate(model, val_dataset, device, num_classes, log, split_name='Val'):
+    """Score the model on val_dataset, log it under split_name; (mIoU, [IoU per class])."""
     model.eval()
     all_preds  = []
     all_labels = []
@@ -377,16 +391,20 @@ def validate(model, val_dataset, device, num_classes, log):
 
     preds  = np.concatenate(all_preds)
     labels = np.concatenate(all_labels)
-    miou   = compute_miou(preds, labels, num_classes)
-    log.info(f'      Val  mIoU = {miou:.4f}')
-    return miou
+    miou, per_cls = compute_miou(preds, labels, num_classes, return_per_class=True)
+    log.info(f'      {split_name:<4} mIoU = {miou:.4f}')
+    return miou, per_cls
 
 
 # ===========================================================================
 # Dataset helpers (mirrors train_synthetic.py)
 # ===========================================================================
 
-def _build_datasets(data_dir, num_frames, img_h, img_w, batch_size, num_workers):
+def _build_datasets(data_dir, num_frames, img_h, img_w, batch_size, num_workers, val_file=None):
+    """
+    (training loader, val_ds, test_ds). val_ds selects best.pth. test_ds is scored once at
+    the end, or is None without a val_file: then the test split does the selecting.
+    """
     mean = [0.485, 0.456, 0.406]
     std  = [0.229, 0.224, 0.225]
     setting = {
@@ -405,10 +423,17 @@ def _build_datasets(data_dir, num_frames, img_h, img_w, batch_size, num_workers)
     train_pre = ThermalSequenceTrainPre(mean=mean, std=std)
     val_pre   = ThermalSequenceValPre(mean=mean, std=std)
     train_ds  = ThermalSequenceDataset(setting, 'train', train_pre, num_frames)
-    val_ds    = ThermalSequenceDataset(setting, 'val',   val_pre,   num_frames)
+    test_ds   = ThermalSequenceDataset(setting, 'val',   val_pre,   num_frames)
+    if val_file:
+        val_ds = ThermalSequenceDataset({**setting, 'eval_source': val_file}, 'val',
+                                        val_pre, num_frames)
+        if len(val_ds) == 0:
+            raise ValueError(f'Validation split {val_file} is empty')
+    else:
+        val_ds, test_ds = test_ds, None
     loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,
                         num_workers=num_workers, pin_memory=True, drop_last=True)
-    return loader, val_ds
+    return loader, val_ds, test_ds
 
 
 # ===========================================================================
@@ -436,10 +461,21 @@ def main():
     parser.add_argument('--num-workers', type=int, default=2)
     parser.add_argument('--seed',        type=int, default=42)
     parser.add_argument('--log-dir',     default=None)
+    parser.add_argument('--val-file',    default=None,
+                        help='Validation split file that selects best.pth (default: '
+                             '<data-dir>/val.txt if it exists; otherwise the test split '
+                             'selects the checkpoint and a warning is logged)')
     args = parser.parse_args()
 
     if not os.path.isabs(args.data_dir):
         args.data_dir = os.path.join(_ROOT, args.data_dir)
+    if args.val_file and not os.path.isabs(args.val_file):
+        args.val_file = os.path.join(_ROOT, args.val_file)
+    if args.val_file and not os.path.isfile(args.val_file):
+        parser.error(f'--val-file {args.val_file} does not exist')
+    default_val = os.path.join(args.data_dir, 'val.txt')
+    if args.val_file is None and os.path.isfile(default_val):
+        args.val_file = default_val
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -464,9 +500,9 @@ def main():
     # ------------------------------------------------------------------
     # Data
     # ------------------------------------------------------------------
-    loader, val_ds = _build_datasets(
+    loader, val_ds, test_ds = _build_datasets(
         args.data_dir, args.num_frames, args.img_h, args.img_w,
-        args.batch_size, args.num_workers,
+        args.batch_size, args.num_workers, args.val_file,
     )
 
     # ------------------------------------------------------------------
@@ -484,7 +520,19 @@ def main():
     log.info(f'  Architecture : {args.arch}')
     log.info(f'  Device       : {device}')
     log.info(f'  Data dir     : {args.data_dir}')
-    log.info(f'  Train/Val    : {len(loader.dataset)}/{len(val_ds)}')
+    log.info(f'  Train/Val    : {len(loader.dataset)}/{len(val_ds)}'
+             + (f'  Test: {len(test_ds)}' if test_ds is not None else ''))
+    if test_ds is None:
+        log.info(f'  WARNING: no validation split ({default_val} not found, --val-file not '
+                 f'given): the test split selects best.pth, so its score is optimistically '
+                 f'biased.')
+    else:
+        # tools/aggregate_ijcv_results.py recognises a run with a validation split by this line
+        log.info(f'  Selection:    best.pth by mIoU on {args.val_file}; test split scored once at the end')
+        for name, other in (('train', loader.dataset), ('test', test_ds)):
+            shared = len(set(val_ds.file_names) & set(other.file_names))
+            if shared:
+                log.info(f'  WARNING: {shared} validation sample(s) are also in the {name} split.')
     log.info(f'  Batch size   : {args.batch_size}  Iters/epoch: {len(loader)}')
     log.info(f'  Epochs       : {args.epochs}')
     log.info(f'  Log dir      : {log_dir}')
@@ -503,8 +551,10 @@ def main():
     # ------------------------------------------------------------------
     # Training loop
     # ------------------------------------------------------------------
-    best_miou  = 0.0
-    best_epoch = 0
+    best_miou    = 0.0
+    best_obj_iou = float('nan')
+    best_epoch   = 0
+    best_path    = os.path.join(ckpt_dir, 'best.pth')
 
     for epoch in range(1, args.epochs + 1):
         avg_loss = train_epoch(model, loader, optimizer, device,
@@ -516,13 +566,13 @@ def main():
             tb.add_scalar('lr', scheduler.get_last_lr()[0], epoch)
 
         if epoch % args.val_every == 0 or epoch == args.epochs:
-            miou = validate(model, val_ds, device, 2, log)
+            miou, per_cls = validate(model, val_ds, device, 2, log)
             if tb:
                 tb.add_scalar('val/miou', miou, epoch)
             if miou > best_miou:
-                best_miou  = miou
-                best_epoch = epoch
-                best_path  = os.path.join(ckpt_dir, 'best.pth')
+                best_miou    = miou
+                best_obj_iou = per_cls[1]
+                best_epoch   = epoch
                 torch.save({'epoch': epoch, 'arch': args.arch,
                             'model_state': model.state_dict(),
                             'miou': miou}, best_path)
@@ -535,10 +585,29 @@ def main():
                         'model_state': model.state_dict()}, ckpt_path)
             log.info(f'      Saved checkpoint → {ckpt_path}')
 
+    # ------------------------------------------------------------------
+    # Test score of the selected checkpoint (only with a validation split)
+    # ------------------------------------------------------------------
+    test_scores = None
+    if test_ds is not None:
+        if best_epoch == 0:
+            log.info('  WARNING: no checkpoint was selected on the validation split, '
+                     'so the test split was not scored.')
+        else:
+            log.info(f'--- Test split, checkpoint of epoch {best_epoch} ---')
+            model.load_state_dict(torch.load(best_path, map_location=device)['model_state'])
+            test_scores = validate(model, test_ds, device, 2, log, split_name='Test')
+            if tb:
+                tb.add_scalar('test/miou', test_scores[0], best_epoch)
+
+    # The two score lines have the format of train_synthetic.py
     log.info('')
     log.info('=' * 65)
     log.info(f'  Training complete')
-    log.info(f'  Best mIoU : {best_miou:.4f}  @ epoch {best_epoch}')
+    log.info(f'  Best mIoU:     {best_miou:.4f}  @ epoch {best_epoch}  '
+             f'(IoU_fruit={best_obj_iou:.4f}, {"validation" if test_ds is not None else "test"} split)')
+    if test_scores is not None:
+        log.info(f'  Test mIoU:     {test_scores[0]:.4f}  (IoU_fruit={test_scores[1][1]:.4f})')
     log.info(f'  Logs      : {log_dir}')
     log.info('=' * 65)
 

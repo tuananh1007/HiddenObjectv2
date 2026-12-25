@@ -67,7 +67,7 @@ from PIL import Image as _PIL_Image
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import ConcatDataset, Dataset, DataLoader
 
 # ---------------------------------------------------------------------------
 # Path setup
@@ -78,6 +78,31 @@ sys.path.insert(0, _ROOT)
 
 from models.encoders.physics_encoder import PhysicsEncoder, THERMAL_ENCODERS
 from losses.physics_loss             import PDEResidualLoss
+
+
+class UnreadableFileError(RuntimeError):
+    """A file of the dataset that exists but cannot be read. Its message names the file."""
+
+
+def read_image(path, mode):
+    """Read a whole image file and convert it to the PIL mode; UnreadableFileError if it fails."""
+    try:
+        with _PIL_Image.open(path) as img:
+            return img.convert(mode)
+    except MemoryError:
+        raise
+    except Exception as e:      # PIL raises many types, SyntaxError included
+        raise UnreadableFileError(f'cannot read {path}: {type(e).__name__}: {e}') from e
+
+
+def read_array(path, mmap_mode=None):
+    """np.load that raises UnreadableFileError, with the path, if the file cannot be read."""
+    try:
+        return np.load(path, mmap_mode=mmap_mode)
+    except MemoryError:
+        raise
+    except Exception as e:
+        raise UnreadableFileError(f'cannot read {path}: {type(e).__name__}: {e}') from e
 
 
 STILL_IMAGE_FORMATS = ('llvip', 'flir', 'ir_images')
@@ -168,7 +193,7 @@ class UnlabeledThermalDataset(Dataset):
         path = os.path.join(self.times_dir, name + '.npy')
         if not os.path.exists(path):
             return np.arange(n_frames, dtype=np.float32) * self.thermal_dt
-        times = np.load(path).astype(np.float32)
+        times = read_array(path).astype(np.float32)
         if times.shape != (n_frames,):
             raise ValueError(f'{path} has shape {times.shape}, but the thermal sequence '
                              f'has {n_frames} frames')
@@ -188,7 +213,7 @@ class UnlabeledThermalDataset(Dataset):
         name = self.names[idx]
 
         # --- Thermal --------------------------------------------------------
-        therm = np.load(os.path.join(self.thermal_dir, name + '.npy'))  # [T, H, W]
+        therm = read_array(os.path.join(self.thermal_dir, name + '.npy'))  # [T, H, W]
         T_all, H, W = therm.shape
         times = self._load_times(name, T_all)
 
@@ -212,7 +237,7 @@ class UnlabeledThermalDataset(Dataset):
         # --- RGB ------------------------------------------------------------
         rgb_path = self._find_rgb(name)
         if rgb_path is not None:
-            _pil = _PIL_Image.open(rgb_path).convert('RGB')
+            _pil = read_image(rgb_path, 'RGB')
             if _pil.size != (W, H):  # PIL size is (width, height)
                 _pil = _pil.resize((W, H), _PIL_Image.BILINEAR)
             rgb = np.array(_pil, dtype=np.float32) / 255.0
@@ -307,10 +332,7 @@ class SingleFrameIRDataset(Dataset):
         name    = os.path.splitext(os.path.basename(ir_path))[0]
 
         # --- Load IR image → temperature -----------------------------------
-        try:
-            ir = np.array(_PIL_Image.open(ir_path).convert('L'))
-        except Exception:
-            ir = np.zeros((256, 320), dtype=np.uint8)
+        ir = np.array(read_image(ir_path, 'L'))
         H, W = ir.shape
         # Linear mapping: pixel [0,255] → temperature [T_min, T_max]
         therm_frame = (ir.astype(np.float32) / 255.0) * (self.t_max - self.t_min) + self.t_min
@@ -325,7 +347,7 @@ class SingleFrameIRDataset(Dataset):
             for ext in self.IMG_EXTS:
                 p = os.path.join(self.rgb_dir, name + ext)
                 if os.path.exists(p):
-                    _pil = _PIL_Image.open(p).convert('RGB')
+                    _pil = read_image(p, 'RGB')
                     if _pil.size != (W, H):  # PIL size is (width, height)
                         _pil = _pil.resize((W, H), _PIL_Image.BILINEAR)
                     rgb = np.array(_pil, dtype=np.float32) / 255.0
@@ -354,12 +376,48 @@ class SingleFrameIRDataset(Dataset):
         }
 
 
+class SkipUnreadable(Dataset):
+    """
+    Wraps a dataset so that a sample with an unreadable file is replaced by the next one.
+
+    Each sample gets the entry 'unreadable': the messages of the files that failed on the
+    way to it, one per line, or an empty string. It travels with the batch because DataLoader
+    workers cannot report to the main process otherwise.
+    """
+
+    def __init__(self, dataset):
+        self.dataset = dataset
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, idx):
+        errors = []
+        for step in range(len(self.dataset)):
+            try:
+                sample = self.dataset[(idx + step) % len(self.dataset)]
+            except UnreadableFileError as e:
+                errors.append(str(e).replace('\n', ' '))
+            else:
+                return {**sample, 'unreadable': '\n'.join(errors)}
+        raise RuntimeError(f'none of the {len(self.dataset)} samples can be read; the first '
+                           f'failure: {errors[0]}')
+
+
 def build_llvip_dataset(data_dir, split, num_frames, crop_h, crop_w, thermal_dt=0.1):
     """
     Build SingleFrameIRDataset from LLVIP directory layout:
         <data-dir>/infrared/{train|test}/*.jpg
         <data-dir>/visible/{train|test}/*.jpg   (optional RGB)
+    split 'all' takes the images of both folders.
     """
+    if split == 'all':
+        parts = [s for s in ('train', 'test')
+                 if os.path.isdir(os.path.join(data_dir, 'infrared', s))]
+        if parts:
+            return ConcatDataset([
+                build_llvip_dataset(data_dir, s, num_frames, crop_h, crop_w, thermal_dt)
+                for s in parts])
     split_name = 'train' if split == 'train' else 'test'
     ir_dir  = os.path.join(data_dir, 'infrared', split_name)
     rgb_dir = os.path.join(data_dir, 'visible', split_name)
@@ -390,9 +448,19 @@ def build_flir_dataset(data_dir, split, num_frames, crop_h, crop_w, thermal_dt=0
         <data-dir>/images/thermal/*.jpg
         <data-dir>/rgb/*.jpg             (optional paired visible)
 
-    The `split` parameter ('train' or 'test') selects train vs val splits in v2.
+    The `split` parameter selects the v2 folders: 'train', 'test' (the val folder) or
+    'all' (both).
     For v1 / flat layouts the split is ignored (all images are used).
     """
+    if split == 'all':
+        # Asked for as 'train' and 'test', and only where the folder exists: 'test' without a
+        # val folder means the train folder, which would then be used twice.
+        parts = [s for s, key in (('train', 'train'), ('test', 'val'))
+                 if os.path.isdir(os.path.join(data_dir, f'images_thermal_{key}', 'data'))]
+        if parts:
+            return ConcatDataset([
+                build_flir_dataset(data_dir, s, num_frames, crop_h, crop_w, thermal_dt)
+                for s in parts])
     split_key = 'val' if split == 'test' else 'train'
 
     # --- FLIR ADAS v2 detection -------------------------------------------
@@ -460,15 +528,18 @@ def accepts_times(module):
 
 
 def train_one_epoch(encoder, pde_loss, loader, optimizer, device, epoch, num_epochs, log,
-                    encoder_times=False, loss_times=False):
+                    encoder_times=False, loss_times=False, unreadable=None):
     """One epoch of the PDE loss.
 
     encoder_times, loss_times: whether to pass the frame times to the encoder and to
     the loss (see accepts_times). A loss without them uses its fixed time step.
+    unreadable: with a SkipUnreadable dataset, the set of failures already logged. New ones
+    are logged and added, and the number of replaced samples is logged after the epoch.
     """
     encoder.train()
     total_pde = 0.0
     n = 0
+    n_replaced = 0
     t0 = time.perf_counter()
 
     for batch in loader:
@@ -477,6 +548,14 @@ def train_one_epoch(encoder, pde_loss, loader, optimizer, device, epoch, num_epo
         T_amb = batch['T_amb'].to(device, non_blocking=True).view(-1, 1, 1, 1)
 
         times = batch['times'].to(device, non_blocking=True)
+
+        if unreadable is not None:
+            for errors in filter(None, batch['unreadable']):
+                n_replaced += 1
+                for error in errors.split('\n'):
+                    if error not in unreadable:
+                        unreadable.add(error)
+                        log.info(f'  WARNING: {error}. Another sample is used instead.')
 
         alpha_map, k_map, _ = encoder(
             therm, rgb, **({'times': times} if encoder_times else {}))
@@ -494,6 +573,9 @@ def train_one_epoch(encoder, pde_loss, loader, optimizer, device, epoch, num_epo
     avg = total_pde / max(n, 1)
     elapsed = time.perf_counter() - t0
     log.info(f'Epoch {epoch:3d}/{num_epochs}  pde={avg:.4f}  t={elapsed:.1f}s')
+    if unreadable is not None:
+        log.info(f'  Unreadable files: {n_replaced} samples replaced in this epoch, '
+                 f'{len(unreadable)} different files so far')
     return avg
 
 
@@ -521,7 +603,12 @@ def main():
     parser.add_argument('--split',       default='train',  choices=['train', 'test', 'all'],
                         help='"train" uses train.txt, "test" uses test.txt, '
                              '"all" scans all .npy files in Thermal/. Applies to '
-                             '--extra-dirs with a Thermal/ folder as well')
+                             '--extra-dirs with a Thermal/ folder as well. For llvip and flir '
+                             'it selects the image folders: train, test (val for flir) or both')
+    parser.add_argument('--skip-unreadable', action='store_true',
+                        help='Replace a sample whose image or array file cannot be read by '
+                             'another sample, log each such file once and their number after '
+                             'every epoch (default: stop with an error that names the file)')
     parser.add_argument('--extra-dirs',  default='',
                         help='Comma-separated extra data dirs for a larger corpus: RGB/ + '
                              'Thermal/ folders, or folders of still IR images')
@@ -613,12 +700,18 @@ def main():
             num_frames=args.num_frames, crop_h=args.crop_h, crop_w=args.crop_w,
             thermal_dt=args.thermal_dt,
         )
-        if len(ds):
+        for name in ds.names:
             # Some prepared folders (CART_HR) store one image repeated as a sequence.
-            first = np.load(os.path.join(ds.thermal_dir, ds.names[0] + '.npy'), mmap_mode='r')
+            try:
+                first = read_array(os.path.join(ds.thermal_dir, name + '.npy'), mmap_mode='r')
+            except UnreadableFileError:
+                if args.skip_unreadable:
+                    continue
+                raise
             if (first == first[:1]).all():
                 log.info(f'  WARNING: all frames of the first sample of {data_dir} are '
                          'identical. ' + STILL_IMAGE_REASON)
+            break
         return ds
 
     if fmt == 'kfuji':
@@ -639,6 +732,10 @@ def main():
             crop_h=args.crop_h, crop_w=args.crop_w, thermal_dt=args.thermal_dt,
         )
 
+    if fmt in ('llvip', 'flir') and args.split == 'all':
+        for part in getattr(main_ds, 'datasets', [main_ds]):
+            log.info(f'  Images:     {part.ir_dir}  ({len(part)} samples)')
+
     datasets = [main_ds]
 
     # Extra directories: sequences if there is a Thermal/ folder, still images otherwise
@@ -654,12 +751,14 @@ def main():
         log.info(f'  Extra dir:  {extra}  ({len(extra_ds)} samples)')
 
     if len(datasets) > 1:
-        from torch.utils.data import ConcatDataset
         dataset = ConcatDataset(datasets)
     else:
         dataset = main_ds
 
     log.info(f'  Total samples: {len(dataset)}')
+    unreadable = None
+    if args.skip_unreadable:
+        dataset, unreadable = SkipUnreadable(dataset), set()
 
     loader = DataLoader(
         dataset,
@@ -697,7 +796,7 @@ def main():
     for epoch in range(1, args.epochs + 1):
         avg_pde = train_one_epoch(
             encoder, pde_loss, loader, optimizer, device, epoch, args.epochs, log,
-            encoder_times=encoder_times, loss_times=loss_times)
+            encoder_times=encoder_times, loss_times=loss_times, unreadable=unreadable)
         scheduler.step()
 
         if avg_pde < best_loss:

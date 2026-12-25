@@ -26,6 +26,7 @@ from dataloader.thermal_sequence_dataset import (
     ThermalSequenceDataset, ThermalSequenceValPre,
 )
 from tools.inspect_checkpoint import load_model_for_eval
+from tools.metrics import IGNORE_LABEL
 
 DATA_DIR = os.path.join(_ROOT, 'datasets', 'HiddenFruits_Real')
 OUT_DIR  = os.path.join(_ROOT, '..', '..', 'Docs', 'IJCV_SI_HiddenObjects', 'figures')
@@ -103,6 +104,8 @@ def overlay_mask(gray_img_01, mask, color_rgb=(1.0, 0.2, 0.2), alpha=0.50):
 
 
 def per_sample_iou(pred, gt):
+    """Fruit IoU; pixels labelled 255 are ignored."""
+    pred = np.where(gt == IGNORE_LABEL, 0, pred)
     inter = int(((pred == 1) & (gt == 1)).sum())
     union = int(((pred == 1) | (gt == 1)).sum())
     return inter / union if union > 0 else 0.0
@@ -129,8 +132,11 @@ def main():
     ious, indices = [], []
     for i in range(len(dataset)):
         sample = dataset[i]
-        pred   = predict(model, sample, device)
         gt     = sample['label'].numpy()
+        if (gt == IGNORE_LABEL).all():
+            print(f'  {sample["fn"]}: no labelled pixel, left out')
+            continue
+        pred   = predict(model, sample, device)
         iou    = per_sample_iou(pred, gt)
         ious.append(iou)
         indices.append(i)
@@ -144,7 +150,7 @@ def main():
     n = args.n_samples
     sorted_idx = np.argsort(ious)
     # Choose samples from different quintiles: avoid all-low or all-high
-    picks = [sorted_idx[int(len(sorted_idx) * q)] for q in
+    picks = [indices[sorted_idx[int(len(sorted_idx) * q)]] for q in
              np.linspace(0.10, 0.90, n)]
 
     os.makedirs(OUT_DIR, exist_ok=True)
@@ -176,7 +182,8 @@ def main():
         tN_img   = thermal_frame(therm, T-1)            # HW [0,1]
 
         # GT and pred overlays on last thermal frame
-        gt_overlay   = overlay_mask(tN_img, gt,   color_rgb=(0.1, 0.9, 0.1))
+        gt_overlay   = overlay_mask(tN_img, np.where(gt == IGNORE_LABEL, 0, gt),
+                                    color_rgb=(0.1, 0.9, 0.1))
         pred_overlay = overlay_mask(tN_img, pred, color_rgb=(1.0, 0.15, 0.15))
 
         imgs = [rgb_img, t0_img, tN_img, gt_overlay, pred_overlay]

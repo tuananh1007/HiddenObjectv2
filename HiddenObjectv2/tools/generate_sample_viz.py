@@ -37,6 +37,7 @@ from dataloader.thermal_sequence_dataset import (
     ThermalSequenceDataset, ThermalSequenceValPre,
 )
 from tools.inspect_checkpoint import load_model_for_eval
+from tools.metrics import IGNORE_LABEL
 
 FIG_DIR = os.path.join(_ROOT, 'report_combined', 'figures')
 os.makedirs(FIG_DIR, exist_ok=True)
@@ -172,13 +173,13 @@ def make_figure(samples_data, title, outpath, ncols=6):
         decay_img  = thermal_decay(therm)
         ov_img     = overlay(rgb, pred)
 
-        # Compute per-sample IoU for annotation
+        # Compute per-sample IoU for annotation (pixels labelled 255 are ignored)
         tp = np.sum((pred == 1) & (lbl == 1))
         fn = np.sum((pred != 1) & (lbl == 1))
-        fp = np.sum((pred == 1) & (lbl != 1))
+        fp = np.sum((pred == 1) & (lbl != 1) & (lbl != IGNORE_LABEL))
         iou = tp / (tp + fn + fp + 1e-6) * 100
 
-        imgs = [rgb, t0_img, decay_img, lbl, pred, ov_img]
+        imgs = [rgb, t0_img, decay_img, np.ma.masked_equal(lbl, IGNORE_LABEL), pred, ov_img]
         cmaps = [None, 'inferno', 'RdBu_r', MASK_CMAP, MASK_CMAP, None]
         vmins = [None, None, None, 0, 0, None]
         vmaxs = [None, None, None, 1, 1, None]

@@ -162,7 +162,7 @@ def main():
     parser.add_argument('--img-h',      type=int, default=373)
     parser.add_argument('--img-w',      type=int, default=548)
     parser.add_argument('--backbone',   default='vmamba_tiny',
-                        choices=['stub', 'vmamba_tiny', 'vmamba_small', 'vmamba_base'])
+                        choices=['stub', 'vmamba_tiny', 'vmamba_small'])
     parser.add_argument('--epsilons',   default='0.001,0.005,0.01,0.02,0.05,0.1',
                         help='Comma-separated epsilon values for attacks. '
                              'These are in the units of the thermal files (degrees C, or '

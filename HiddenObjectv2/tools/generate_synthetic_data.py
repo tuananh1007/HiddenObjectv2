@@ -62,6 +62,11 @@ Output directory structure (matches HiddenFruits dataset format):
 Train, validation and test samples come from three separate random streams, so
 --n-val does not change the train and test samples that --seed gives.
 
+The image borders are zero-flux, in the same discrete form as in the physics loss
+(losses/physics_loss.py): every edge pixel is repeated once outside the image. Earlier
+versions gave edge pixels the Laplacian of their inner neighbour instead. --legacy-border
+brings that back and reproduces their train and test samples exactly.
+
 Usage:
     python tools/generate_synthetic_data.py \
         --out-dir datasets/HiddenFruits \
@@ -102,8 +107,17 @@ from PIL import Image, ImageDraw
 # Physics simulation
 # ---------------------------------------------------------------------------
 
-def _laplacian(T: np.ndarray) -> np.ndarray:
-    """5-point finite-difference Laplacian ∇²T with zero-flux boundary."""
+def _laplacian(T: np.ndarray, legacy_border: bool = False) -> np.ndarray:
+    """5-point finite-difference Laplacian ∇²T with zero-flux boundary.
+
+    The edge pixels are replicated outside the image, as in PDEResidualLoss, so no heat
+    crosses the border. legacy_border=True is the rule of earlier versions: an edge pixel
+    takes the Laplacian of its inner neighbour, which is not a zero-flux border.
+    """
+    if not legacy_border:
+        P = np.pad(T, 1, mode='edge')
+        return P[:-2, 1:-1] + P[2:, 1:-1] + P[1:-1, :-2] + P[1:-1, 2:] - 4 * T
+
     lap = np.zeros_like(T)
     lap[1:-1, 1:-1] = (
         T[:-2,  1:-1]   # T(y-1, x)
@@ -112,7 +126,7 @@ def _laplacian(T: np.ndarray) -> np.ndarray:
         + T[1:-1,  2:]  # T(y, x+1)
         - 4 * T[1:-1, 1:-1]
     )
-    # Boundary: replicate neighbour (zero flux)
+    # Edge pixels: the Laplacian of the inner neighbour
     lap[0,  :] = lap[1,  :]
     lap[-1, :] = lap[-2, :]
     lap[:,  0] = lap[:,  1]
@@ -130,6 +144,7 @@ def simulate_thermal_sequence(
     n_substeps: int   = 5,   # Euler sub-steps per output frame (stability)
     noise_std: float  = 0.05,# thermal sensor noise (°C)
     rng:       np.random.Generator = None,
+    legacy_border: bool = False,  # see _laplacian
 ) -> np.ndarray:
     """
     Simulate the heat equation and return n_frames temperature snapshots.
@@ -148,7 +163,7 @@ def simulate_thermal_sequence(
 
     for _ in range(n_frames):
         for _ in range(n_substeps):
-            lap = _laplacian(T)
+            lap = _laplacian(T, legacy_border)
             dT = alpha_map * lap - k_map * (T - T_amb)
             T = T + dt_sub * dT
             # Soft clamp: temperatures stay within physical range
@@ -239,6 +254,8 @@ def generate_scene(
     mode: str = 'heat_pulse',  # 'heat_pulse' | 'passive'
     occlude_rgb: bool = False,  # replace fruit pixels in RGB with background texture
     species: str = 'apple',    # 'apple' | 'orange' | 'pear'
+    legacy_border: bool = False,  # border rule of earlier versions, see _laplacian
+    noise_std: float = None,   # sensor noise in °C; None → the noise of the mode
 ):
     """
     Generate one synthetic scene.
@@ -251,6 +268,8 @@ def generate_scene(
                               small initial ΔT (fruit 1–4 °C above ambient).
             'low_contrast'  — reduced material gap + overlapping temps;
                               designed to challenge trivial baselines.
+        noise_std: Any value, 0 included, uses the same random draws, so the scene
+            itself does not depend on it.
 
     Returns:
         rgb      [H, W, 3]  uint8 (foliage background + fruit regions)
@@ -356,13 +375,15 @@ def generate_scene(
     else:
         sim_substeps = 5
         sim_noise = 0.05
+    if noise_std is not None:
+        sim_noise = noise_std
 
     sim_dt = frame_interval(mode, dt)
 
     thermal = simulate_thermal_sequence(
         alpha_map, k_map, T_init, T_amb,
         n_frames=n_frames, dt=sim_dt, n_substeps=sim_substeps,
-        noise_std=sim_noise, rng=rng,
+        noise_std=sim_noise, rng=rng, legacy_border=legacy_border,
     )  # [T, H, W] float32
 
     # -----------------------------------------------------------------------
@@ -457,8 +478,13 @@ def write_dataset(
     mode: str = 'heat_pulse',
     occlude_rgb: bool = False,
     species: str = 'apple',
+    legacy_border: bool = False,
+    noise_std: float = None,
 ):
-    """Generate and save n_samples scenes for the given split."""
+    """Generate and save n_samples scenes for the given split.
+
+    legacy_border, noise_std: see generate_scene.
+    """
     rgb_dir   = os.path.join(out_dir, 'RGB')
     therm_dir = os.path.join(out_dir, 'Thermal')
     label_dir = os.path.join(out_dir, 'Label')
@@ -485,6 +511,7 @@ def write_dataset(
         rgb, thermal, label, alpha_gt, k_gt, count, T_amb = generate_scene(
             H=H, W=W, n_frames=n_frames, rng=rng, mode=mode,
             occlude_rgb=occlude_rgb, species=species,
+            legacy_border=legacy_border, noise_std=noise_std,
         )
 
         # Save RGB
@@ -561,6 +588,11 @@ def main():
                         help='Replace fruit pixels in RGB with background foliage '
                              'texture (fruits visually hidden; thermal unchanged). '
                              'Use to create the hidden-object RGB-ablation dataset.')
+    parser.add_argument('--legacy-border', action='store_true',
+                        help='Border rule of earlier versions of this tool (edge pixels take '
+                             'the Laplacian of their inner neighbour), which reproduces their '
+                             'samples exactly. Default: zero-flux borders, as in the physics '
+                             'loss.')
     parser.add_argument('--smoke-test', action='store_true',
                         help='Generate tiny dataset for quick sanity check '
                              '(20 train, 8 test, 120x160, 4 frames)')
@@ -590,19 +622,23 @@ def main():
     print(f'Resolution  : {args.height} x {args.width}')
     print(f'Frames      : {args.frames}')
     print(f'Interval    : {frame_interval(args.mode)} s between frames')
+    print(f'Border      : {"legacy" if args.legacy_border else "zero-flux"}')
     print(f'Train/Val/Test : {args.n_train} / {args.n_val} / {args.n_test}')
     print()
 
     write_dataset(args.out_dir, 'train', args.n_train,
                   args.height, args.width, args.frames, args.seed,
-                  mode=args.mode, occlude_rgb=args.occlude_rgb, species=args.species)
+                  mode=args.mode, occlude_rgb=args.occlude_rgb, species=args.species,
+                  legacy_border=args.legacy_border)
     if args.n_val > 0:
         write_dataset(args.out_dir, 'val', args.n_val,
                       args.height, args.width, args.frames, args.seed,
-                      mode=args.mode, occlude_rgb=args.occlude_rgb, species=args.species)
+                      mode=args.mode, occlude_rgb=args.occlude_rgb, species=args.species,
+                      legacy_border=args.legacy_border)
     write_dataset(args.out_dir, 'test',  args.n_test,
                   args.height, args.width, args.frames, args.seed,
-                  mode=args.mode, occlude_rgb=args.occlude_rgb, species=args.species)
+                  mode=args.mode, occlude_rgb=args.occlude_rgb, species=args.species,
+                  legacy_border=args.legacy_border)
 
     print('\nDone.  Run the smoke test:')
     print('  python tools/smoke_test.py')

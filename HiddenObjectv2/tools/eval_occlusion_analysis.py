@@ -8,6 +8,8 @@ region in the label mask correlates with distinctive RGB features.
 Samples where the RGB visibility is LOW but thermal performance is HIGH
 are evidence of the physics-guided advantage under occlusion.
 
+Pixels labelled 255 are ignored.
+
 Produces a JSON report and prints a summary table.
 
 Usage:
@@ -32,13 +34,14 @@ from dataloader.thermal_sequence_dataset import (
     ThermalSequenceDataset, ThermalSequenceValPre,
 )
 from tools.inspect_checkpoint import load_model_for_eval
+from tools.metrics import IGNORE_LABEL
 
 MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 STD  = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
 
 def compute_iou(pred, gt, cls=1):
-    p = (pred == cls)
+    p = (pred == cls) & (gt != IGNORE_LABEL)
     g = (gt == cls)
     inter = (p & g).sum()
     union = (p | g).sum()
@@ -86,6 +89,8 @@ def trivial_baseline_iou(thermal_npy, label):
     frame0 = thermal_npy[0]
     frame_last = thermal_npy[-1]
     cooling_rate = np.abs(frame0 - frame_last)
+    labelled = label != IGNORE_LABEL
+    cooling_rate, label = cooling_rate[labelled], label[labelled]
 
     best_miou = 0.0
     for tau in np.linspace(cooling_rate.min(), cooling_rate.max(), 100):
@@ -112,6 +117,9 @@ def evaluate_all(model, dataset, data_dir, device):
         therm_t = sample['thermal_seq'].unsqueeze(0).to(device)
         times_t = sample['times'].unsqueeze(0).to(device)
         gt = sample['label'].numpy().astype(np.int32)
+        if (gt == IGNORE_LABEL).all():
+            print(f'  {name}: no labelled pixel, left out')
+            continue
 
         seg_out = model(rgb_t, therm_t, times=times_t)
         if seg_out.shape[-2:] != gt.shape:
@@ -196,7 +204,7 @@ def main():
     parser.add_argument('--ckpt',       required=True)
     parser.add_argument('--data-dir',   required=True)
     parser.add_argument('--backbone',   default='vmamba_tiny',
-                        choices=['stub', 'vmamba_tiny', 'vmamba_small', 'vmamba_base'])
+                        choices=['stub', 'vmamba_tiny', 'vmamba_small'])
     parser.add_argument('--num-frames', type=int, default=4)
     parser.add_argument('--img-h',      type=int, default=373)
     parser.add_argument('--img-w',      type=int, default=548)

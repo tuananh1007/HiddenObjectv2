@@ -41,7 +41,7 @@ HINT_PRETRAIN_FLIR_COMBINED="Stage 1 physics checkpoint. Build it with: bash too
 HINT_PRETRAIN_COMBINED="Stage 1 physics checkpoint (LLVIP + KFuji). See 'Experiment scripts' in HiddenObjectv2/README.md."
 HINT_PRETRAIN_CITRUSFARM="Stage 1 physics checkpoint (CitrusFarm). See 'Experiment scripts' in HiddenObjectv2/README.md."
 VMAMBA_WEIGHTS="pretrained/vmamba/vssmtiny_dp01_ckpt_epoch_292.pth"
-HINT_VMAMBA_WEIGHTS="ImageNet VMamba-Tiny weights. Without this file the backbone is randomly initialised. See Step 5 of the top-level README."
+HINT_VMAMBA_WEIGHTS="ImageNet VMamba-Tiny weights. Training stops without this file. See Step 5 of the top-level README."
 
 _PREFLIGHT_MISSING=0
 
