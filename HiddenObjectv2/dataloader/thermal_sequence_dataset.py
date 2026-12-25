@@ -6,6 +6,7 @@ controlled heat pulse.  Each sample contains:
 
     rgb:          [3, H, W]        Single aligned RGB frame (normalized).
     thermal_seq:  [T, H, W]        LWIR sequence of T frames (raw temperature).
+    times:        [T]              Frame times in seconds (float32, increasing).
     label:        [H, W]           Segmentation ground truth (integer class map).
     T_amb:        scalar            Estimated ambient temperature.
     count_gt:     int               Number of hidden objects in the scene.
@@ -18,7 +19,12 @@ Dataset directory structure:
                     OR <name>.npy    (pre-stacked [T,H,W] float array)
       Label/        <name>.png       (segmentation mask)
       Counts/       <name>.txt       (optional: one integer = object count)
+      Times/        <name>.npy       (optional: float32 [T], seconds from the first
+                                     frame, strictly increasing, one entry per
+                                     stored thermal frame; without it, frames are
+                                     taken as evenly spaced by frame_interval)
       train.txt     (one sample name per line)
+      val.txt       (optional, same format)
       test.txt
 
 Temperature encoding in thermal images:
@@ -33,6 +39,7 @@ The dataset supports two acquisition modes:
 
 import os
 import glob
+import zlib
 import numpy as np
 import torch
 import torch.utils.data as data
@@ -50,7 +57,8 @@ class ThermalSequenceTrainPre:
       - Random scale in [0.75, 1.25].
       - Random crop to (crop_h, crop_w).
       - ImageNet normalization for RGB.
-      - Per-sequence normalization for thermal (subtract mean, keep scale).
+      - Thermal frames get the same geometry but no normalization: the
+        returned values stay in the units of the files (raw temperature).
     """
 
     def __init__(
@@ -129,7 +137,8 @@ class ThermalSequenceTrainPre:
 
 class ThermalSequenceValPre:
     """
-    Preprocessing for validation/test: only normalization, no augmentation.
+    Preprocessing for validation/test: ImageNet normalization of the RGB image
+    only. No augmentation, and the thermal frames are returned unchanged.
     """
 
     def __init__(
@@ -151,6 +160,9 @@ class ThermalSequenceValPre:
 # Dataset
 # ---------------------------------------------------------------------------
 
+TIME_MODES = ('none', 'shuffle', 'reverse', 'repeat_first', 'repeat_mean')
+
+
 class ThermalSequenceDataset(data.Dataset):
     """
     Dataset for loading synchronized RGB + LWIR thermal video sequences.
@@ -165,11 +177,34 @@ class ThermalSequenceDataset(data.Dataset):
         split_name: 'train' or 'val'.
         preprocess: Callable preprocessing transform.
         num_frames: Number of temporal frames T to load.
+        frame_interval: Seconds between stored frames, used for samples without
+                    a Times/<sample>.npy file.
+        time_mode:  Control applied to the returned frames after resampling;
+                    'times' is left unchanged, so the model is still told that
+                    the frames are in order:
+                      none          frames as recorded
+                      shuffle       fixed permutation seeded from the sample name
+                                    (never the identity when T > 1)
+                      reverse       last frame first
+                      repeat_first  first frame T times
+                      repeat_mean   time-mean frame T times
+                    T_amb is estimated from the frames that are returned, so it
+                    carries nothing from frames the control removed.
+
+    The time stamps are read from setting['times_root'] if given, else from the
+    folder Times/ beside the thermal folder.
     """
 
-    def __init__(self, setting: dict, split_name: str, preprocess=None, num_frames: int = 8):
+    def __init__(self, setting: dict, split_name: str, preprocess=None, num_frames: int = 8,
+                 frame_interval: float = 0.1, time_mode: str = 'none'):
         super().__init__()
         assert split_name in ('train', 'val')
+        if not frame_interval > 0:
+            raise ValueError(f'frame_interval must be positive, got {frame_interval}')
+        if time_mode not in TIME_MODES:
+            raise ValueError(f'time_mode must be one of {TIME_MODES}, got {time_mode!r}')
+        self.frame_interval = float(frame_interval)
+        self.time_mode = time_mode
         self.split = split_name
         self.preprocess = preprocess
         self.num_frames = num_frames
@@ -179,6 +214,8 @@ class ThermalSequenceDataset(data.Dataset):
         self.rgb_format    = setting.get('rgb_format', '.png')
         self.thermal_root  = setting['thermal_root']
         self.thermal_format = setting.get('thermal_format', '.npy')
+        self.times_root    = setting.get('times_root') or os.path.join(
+            os.path.dirname(os.path.normpath(self.thermal_root)), 'Times')
         self.gt_root       = setting['gt_root']
         self.gt_format     = setting.get('gt_format', '.png')
         self.gt_transform  = setting.get('transform_gt', False)
@@ -206,7 +243,7 @@ class ThermalSequenceDataset(data.Dataset):
         rgb = np.array(_PILImage.open(rgb_path).convert('RGB'), dtype=np.uint8)
 
         # ---- Thermal Sequence --------------------------------------
-        thermal_seq = self._load_thermal(name)        # [T, H, W] float32
+        thermal_seq, times = self._load_thermal(name)  # [T, H, W], [T] float32
 
         # Estimate ambient temperature from the last frame's background
         # (or from a scene-wide percentile if full coverage is available)
@@ -236,12 +273,14 @@ class ThermalSequenceDataset(data.Dataset):
         rgb_t     = torch.from_numpy(np.ascontiguousarray(rgb)).float()
         therm_t   = torch.from_numpy(np.ascontiguousarray(thermal_seq)).float()
         label_t   = torch.from_numpy(np.ascontiguousarray(label)).long()
+        times_t   = torch.from_numpy(times)
         T_amb_t   = torch.tensor(T_amb, dtype=torch.float32)
         count_t   = torch.tensor(count_gt, dtype=torch.float32)
 
         return {
             'data':        rgb_t,        # [3, H, W]
             'thermal_seq': therm_t,      # [T, H, W]
+            'times':       times_t,      # [T] seconds
             'label':       label_t,      # [H, W]
             'T_amb':       T_amb_t,      # scalar
             'count_gt':    count_t,      # scalar (-1 if unavailable)
@@ -249,9 +288,13 @@ class ThermalSequenceDataset(data.Dataset):
             'n':           len(self.file_names),
         }
 
-    def _load_thermal(self, name: str) -> np.ndarray:
+    def _load_thermal(self, name: str):
         """
-        Load thermal video sequence.
+        Load a thermal sequence and its frame times, resample both to num_frames
+        and apply time_mode to the frames.
+
+        Returns:
+            (seq [T, H, W] float32, times [T] float32)
 
         Supports two formats:
           1. .npy file: float32 array [T, H, W]
@@ -300,20 +343,63 @@ class ThermalSequenceDataset(data.Dataset):
                     f"Expected: {npy_path} or directory {seq_dir}"
                 )
 
-        # Ensure we have exactly num_frames by temporal interpolation or truncation
-        seq = self._fix_temporal_length(seq)
-        return seq
+        times = self._load_times(name, seq.shape[0])
+        # Ensure we have exactly num_frames frames
+        seq, times = self._fix_temporal_length(seq, times)
+        return self._apply_time_mode(seq, name), times.astype(np.float32)
 
-    def _fix_temporal_length(self, seq: np.ndarray) -> np.ndarray:
+    def _load_times(self, name: str, n_frames: int) -> np.ndarray:
         """
-        Resample sequence to exactly self.num_frames frames.
-        Uses linear interpolation if needed.
+        Times of the stored frames in seconds, float64 [n_frames]: Times/<name>.npy
+        if it exists, else multiples of frame_interval.
+        """
+        path = os.path.join(self.times_root, name + '.npy')
+        if not os.path.exists(path):
+            return np.arange(n_frames, dtype=np.float64) * self.frame_interval
+        times = np.load(path).astype(np.float64)
+        if times.shape != (n_frames,):
+            raise ValueError(
+                f'{path} has shape {times.shape}, but the thermal sequence has '
+                f'{n_frames} frame(s): expected one time per frame')
+        if not np.isfinite(times).all() or not (np.diff(times) > 0).all():
+            raise ValueError(f'{path}: times must be finite and strictly increasing, '
+                             f'got {times.tolist()}')
+        return times
+
+    def _apply_time_mode(self, seq: np.ndarray, name: str) -> np.ndarray:
+        """Apply the frame control self.time_mode (see the class docstring)."""
+        T = seq.shape[0]
+        if self.time_mode == 'none' or T == 1:
+            return seq
+        if self.time_mode == 'reverse':
+            return seq[::-1].copy()
+        if self.time_mode == 'repeat_first':
+            return np.repeat(seq[:1], T, axis=0)
+        if self.time_mode == 'repeat_mean':
+            return np.repeat(seq.mean(axis=0, keepdims=True), T, axis=0)
+        # shuffle: crc32 is stable across processes, unlike hash(). Own generator,
+        # so the augmentation random stream is not touched.
+        rng  = np.random.RandomState(zlib.crc32(name.encode('utf-8')))
+        perm = rng.permutation(T)
+        while (perm == np.arange(T)).all():
+            perm = rng.permutation(T)
+        return seq[perm]
+
+    def _fix_temporal_length(self, seq: np.ndarray, times: np.ndarray):
+        """
+        Resample the frames and their times to exactly self.num_frames entries, by
+        linear interpolation at the same (fractional) frame indices, so the
+        returned times are the real times of the returned frames.
+
+        A single stored frame is repeated; the copies get times frame_interval
+        apart because times must increase.
         """
         T_orig = seq.shape[0]
         if T_orig == self.num_frames:
-            return seq
+            return seq, times
         if T_orig == 1:
-            return np.repeat(seq, self.num_frames, axis=0)
+            return (np.repeat(seq, self.num_frames, axis=0),
+                    times[0] + np.arange(self.num_frames) * self.frame_interval)
 
         # Linear interpolation along the time axis
         indices = np.linspace(0, T_orig - 1, self.num_frames)
@@ -322,7 +408,7 @@ class ThermalSequenceDataset(data.Dataset):
         w  = (indices - lo).astype(np.float32)
 
         out = (1 - w[:, None, None]) * seq[lo] + w[:, None, None] * seq[hi]
-        return out.astype(np.float32)
+        return out.astype(np.float32), np.interp(indices, np.arange(T_orig), times)
 
     def get_length(self):
         return len(self.file_names)
@@ -369,7 +455,8 @@ def get_train_loader(engine, cfg, num_frames: int = 8):
         scale_range=getattr(cfg, 'train_scale_array', [0.75, 1.0, 1.25]),
     )
 
-    dataset = ThermalSequenceDataset(setting, 'train', preprocess, num_frames)
+    dataset = ThermalSequenceDataset(setting, 'train', preprocess, num_frames,
+                                     frame_interval=getattr(cfg, 'thermal_dt', 0.1))
 
     sampler = None
     if engine.distributed:
@@ -411,7 +498,8 @@ def get_val_loader(cfg, num_frames: int = 8):
         std=cfg.norm_std.tolist(),
     )
 
-    dataset = ThermalSequenceDataset(setting, 'val', preprocess, num_frames)
+    dataset = ThermalSequenceDataset(setting, 'val', preprocess, num_frames,
+                                     frame_interval=getattr(cfg, 'thermal_dt', 0.1))
 
     loader = DataLoader(
         dataset,

@@ -1,0 +1,25 @@
+# Unit tests on the CPU: stub backbone, generated data, no download. Versions follow environment.yml.
+name: tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: HiddenObjectv2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install PyTorch (CPU) and the packages the tests need
+        run: |
+          pip install torch==2.1.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install "numpy<2" scipy pillow pytest
+      - run: pytest tests -q

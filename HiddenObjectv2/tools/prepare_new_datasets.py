@@ -2,11 +2,12 @@
 Prepare IRTPVC, CART, and CitrusFarm datasets for training at 373×548 resolution.
 
 IRTPVC:  Pulsed thermography, 256×320, 32 frames → resize to 373×548, subsample to 8 frames
+         (log-spaced from the first to the last frame; Times/<name>.npy holds their times)
 CART:    Aerial RGB-Thermal, 960×600, single frame → resize to 373×548, duplicate to T=4
 CitrusFarm: LWIR orchard, 640×512, individual frames → stack T=8 consecutive, resize to 373×548
 
 Usage (from Code/HiddenObjectv2/):
-    python tools/prepare_new_datasets.py --dataset irtpvc
+    python tools/prepare_new_datasets.py --dataset irtpvc --irtpvc-frame-interval <seconds>
     python tools/prepare_new_datasets.py --dataset cart
     python tools/prepare_new_datasets.py --dataset citrusfarm
 """
@@ -26,30 +27,60 @@ TARGET_H, TARGET_W = 373, 548
 # ---------------------------------------------------------------------------
 # IRTPVC: Resize + temporal subsample
 # ---------------------------------------------------------------------------
-def prepare_irtpvc(src_dir, dst_dir, num_frames=8):
-    """Resize IRTPVC from 256×320 to 373×548, subsample 32→num_frames frames."""
+def select_log_spaced_frames(total_frames, num_frames):
+    """Choose num_frames distinct, increasing frame indices from 0 to total_frames - 1.
+
+    The indices are log-spaced: dense early, where a pulsed sequence cools fast, and
+    sparse late. Where rounding would repeat an index, the next free one is taken. The
+    first and last frames are always included (only the first when num_frames is 1).
+
+    Returns an int array [num_frames].
+    """
+    if num_frames < 1:
+        raise ValueError(f'num_frames must be at least 1, got {num_frames}')
+    if num_frames > total_frames:
+        raise ValueError(f'cannot select {num_frames} distinct frames from a sequence '
+                         f'of {total_frames}')
+    ideal = np.rint(np.geomspace(1, total_frames, num_frames)).astype(int) - 1
+    indices = []
+    for i, idx in enumerate(ideal):
+        if indices:
+            idx = max(idx, indices[-1] + 1)
+        # Leave room for the frames still to be chosen.
+        indices.append(min(int(idx), total_frames - num_frames + i))
+    return np.array(indices, dtype=int)
+
+
+def prepare_irtpvc(src_dir, dst_dir, num_frames=8, frame_interval=1.0):
+    """Resize IRTPVC from 256×320 to 373×548 and select num_frames of its frames.
+
+    frame_interval is the time between two source frames in seconds. Each sample's
+    Times/<name>.npy is the selected indices times this interval.
+    """
     os.makedirs(os.path.join(dst_dir, 'RGB'), exist_ok=True)
     os.makedirs(os.path.join(dst_dir, 'Thermal'), exist_ok=True)
     os.makedirs(os.path.join(dst_dir, 'Label'), exist_ok=True)
     os.makedirs(os.path.join(dst_dir, 'Counts'), exist_ok=True)
+    os.makedirs(os.path.join(dst_dir, 'Times'), exist_ok=True)
 
     therm_dir = os.path.join(src_dir, 'Thermal')
     samples = sorted([f.replace('.npy', '') for f in os.listdir(therm_dir) if f.endswith('.npy')])
 
-    # Log-spaced frame indices for subsampling (captures fast early + slow late decay)
-    total_frames = 32
-    frame_indices = np.unique(np.geomspace(1, total_frames, num_frames).astype(int) - 1)
-    # Ensure we have exactly num_frames
-    if len(frame_indices) < num_frames:
-        extra = np.linspace(0, total_frames - 1, num_frames).astype(int)
-        frame_indices = np.unique(np.concatenate([frame_indices, extra]))[:num_frames]
-    frame_indices = sorted(frame_indices[:num_frames])
-    print(f'  Frame indices (from 32): {frame_indices}')
+    selections = {}  # source length → selected frame indices
+    print(f'  Source frame interval: {frame_interval} s')
 
     for i, name in enumerate(samples):
         # Thermal: load, subsample, resize
         therm = np.load(os.path.join(therm_dir, f'{name}.npy'))  # [32, 256, 320]
+        total_frames = len(therm)
+        if total_frames not in selections:
+            selections[total_frames] = select_log_spaced_frames(total_frames, num_frames)
+            print(f'  Frame indices (from {total_frames}): '
+                  f'{selections[total_frames].tolist()}')
+        frame_indices = selections[total_frames]
         therm_sub = therm[frame_indices]  # [num_frames, 256, 320]
+        np.save(os.path.join(dst_dir, 'Times', f'{name}.npy'),
+                (frame_indices * frame_interval).astype(np.float32))
 
         # Resize each frame to target resolution
         therm_resized = np.zeros((num_frames, TARGET_H, TARGET_W), dtype=np.float32)
@@ -84,7 +115,7 @@ def prepare_irtpvc(src_dir, dst_dir, num_frames=8):
         print(f'  [{i+1}/{len(samples)}] {name}  thermal: {therm_resized.shape}')
 
     # Copy split files
-    for split_file in ['train.txt', 'test.txt', 'mode.txt']:
+    for split_file in ['train.txt', 'val.txt', 'test.txt', 'mode.txt']:
         src_path = os.path.join(src_dir, split_file)
         if os.path.exists(src_path):
             with open(src_path) as f:
@@ -313,7 +344,14 @@ def main():
     parser = argparse.ArgumentParser(description='Prepare new datasets at 373×548')
     parser.add_argument('--dataset', required=True,
                         choices=['irtpvc', 'cart', 'citrusfarm', 'all'])
+    parser.add_argument('--irtpvc-frame-interval', type=float, default=1.0, metavar='SECONDS',
+                        help='Seconds between two consecutive IRTPVC source frames, used to '
+                             'write Times/. The default 1.0 is a placeholder, not a measured '
+                             'value: set it to the real acquisition interval before reading '
+                             'anything physical into alpha and k.')
     args = parser.parse_args()
+    if not (np.isfinite(args.irtpvc_frame_interval) and args.irtpvc_frame_interval > 0):
+        parser.error('--irtpvc-frame-interval must be a positive number of seconds')
 
     if args.dataset in ('irtpvc', 'all'):
         print('=== Preparing IRTPVC ===')
@@ -321,6 +359,7 @@ def main():
             src_dir=os.path.join(_ROOT, 'datasets', 'IRTPVC'),
             dst_dir=os.path.join(_ROOT, 'datasets', 'IRTPVC_HR'),
             num_frames=8,
+            frame_interval=args.irtpvc_frame_interval,
         )
 
     if args.dataset in ('cart', 'all'):

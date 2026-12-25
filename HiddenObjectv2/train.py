@@ -18,6 +18,10 @@ Training stages:
         All model components are trained end-to-end.
         The visual backbone uses a lower learning rate (pretrained features).
 
+Frame times:
+    Read from the dataset's Times/<sample>.npy (seconds) where it exists, otherwise
+    frames are config.thermal_dt apart. They are passed to the encoder and the PDE loss.
+
 Success criteria:
     - Fewer missed fruits vs. RGB-only baseline.
     - Real-time on Jetson Orin (≤ 200% latency overhead).
@@ -123,9 +127,10 @@ def evaluate(model, val_dataset, cfg, device):
         for sample in tqdm(val_dataset, desc='Eval', leave=False):
             rgb       = sample['data'].unsqueeze(0).to(device)
             therm_seq = sample['thermal_seq'].unsqueeze(0).to(device)
+            times     = sample['times'].unsqueeze(0).to(device)   # [1, T] seconds
             label     = sample['label'].numpy()
 
-            pred = model(rgb, therm_seq)          # [1, C, H, W]
+            pred = model(rgb, therm_seq, times=times)   # [1, C, H, W]
             pred = torch.argmax(pred, dim=1).squeeze(0).cpu().numpy()
 
             h, w = label.shape
@@ -323,11 +328,13 @@ with Engine(custom_parser=parser) as engine:
             rgb       = batch['data'].to(device, non_blocking=True)
             therm_seq = batch['thermal_seq'].to(device, non_blocking=True)
             T_amb_b   = batch['T_amb'].to(device, non_blocking=True)
+            times     = batch['times'].to(device, non_blocking=True)   # [B, T] seconds
 
             # Stage 1: physics pre-training forward
             _model = model.module if engine.distributed else model
             pde_loss, phy_dict = _model.forward_physics_pretrain(
-                rgb, therm_seq, T_amb=T_amb_b.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
+                rgb, therm_seq, T_amb=T_amb_b.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1),
+                times=times,
             )
 
             optimizer_s1.zero_grad()
@@ -475,6 +482,7 @@ with Engine(custom_parser=parser) as engine:
             label     = batch['label'].to(device, non_blocking=True)
             T_amb_b   = batch['T_amb'].to(device, non_blocking=True)
             count_gt  = batch['count_gt'].to(device, non_blocking=True)
+            times     = batch['times'].to(device, non_blocking=True)   # [B, T] seconds
 
             # Ignore samples where count annotation is unavailable
             count_gt_in = count_gt if (count_gt >= 0).all() else None
@@ -483,6 +491,7 @@ with Engine(custom_parser=parser) as engine:
                 rgb, therm_seq, label=label,
                 count_gt=count_gt_in,
                 T_amb=T_amb_b.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1),
+                times=times,
             )
 
             # Backpropagate this process's own loss: DistributedDataParallel averages

@@ -75,11 +75,11 @@ CUDA_VISIBLE_DEVICES="$GPU_A" "$PY" $TRAIN \
 echo ""
 echo "========================================================"
 echo "Phase 2 complete.  $(date)"
-echo "Best mIoU per T:"
+echo "mIoU per T:"
 for T in 1 2 4 8; do
     LOG="logs/hiddenfruit_real_T${T}_seed42/train.log"
     if [ "$T" = "8" ]; then LOG="logs/hiddenfruit_real_seed42/train.log"; fi
-    BEST=$(grep "New best mIoU" "$LOG" 2>/dev/null | tail -1 | grep -oP 'mIoU=\K[0-9.]+' || echo "?")
-    echo "  T=$T: mIoU=$BEST"
+    read -r SCORE KIND <<< "$(read_score "$LOG")"
+    echo "  T=$T: mIoU=$SCORE$(score_label "$KIND")"
 done
 echo "========================================================"

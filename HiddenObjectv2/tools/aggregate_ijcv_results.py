@@ -4,6 +4,18 @@ Aggregate all IJCV revision experiment results into a single summary report.
 Run this after all experiments complete to produce a consolidated report
 with multi-seed means±std, temporal ablation tables, and comparison tables.
 
+Which score is read from a train.log:
+  test  the final "Test mIoU:" line. The run had a validation split (val.txt) that
+        selected the checkpoint, and the test split was scored once.
+  val   the last "Best mIoU" line of a run with a validation split but no "Test mIoU:"
+        line, for example one that stopped early. It is a validation score. Such a run is
+        recognised by its "Selection:" line, or by "validation split)" on the final
+        "Best mIoU:" line.
+  best  the last "Best mIoU" line of any other log. The test split selected the
+        checkpoint, so this is the highest test score of the run and biased upwards.
+The output marks every run with one of the three. A group that mixes them is still
+averaged, with a warning, because its mean compares unlike numbers.
+
 Usage:
     python tools/aggregate_ijcv_results.py
     python tools/aggregate_ijcv_results.py --out-dir figures_paper
@@ -16,9 +28,19 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_HERE)
 
 
+# The three kinds of score (see the module docstring), as named in warnings
+SOURCES = {'test': 'final test scores',
+           'val':  'validation scores of runs without a test score',
+           'best': '"Best mIoU" scores selected on the test split'}
+
+
 def parse_train_log(log_dir):
-    """Extract best mIoU and final gamma from a training log directory."""
-    result = {'best_miou': None, 'gamma': None, 'pde_loss': None}
+    """Extract the mIoU to report, its source and the final gamma from a log directory.
+
+    'miou' is in percent; 'source' is 'test', 'val' or 'best' (see the module docstring)."""
+    result = {'miou': None, 'source': None, 'gamma': None, 'pde_loss': None}
+    best = test = None
+    has_val = False
 
     # Find the training log file
     log_files = glob.glob(os.path.join(log_dir, 'train.log'))
@@ -33,13 +55,24 @@ def parse_train_log(log_dir):
             continue
 
         for line in lines:
+            # Signs of a run whose checkpoint was selected on a validation split
+            if re.match(r'\s*Selection:\s+best\.pth by mIoU on ', line) \
+                    or re.match(r'\s*Best mIoU:.*validation split\)', line):
+                has_val = True
+
             # Look for best mIoU
             m = re.search(r'[Bb]est.*?mIoU[:\s=]+([0-9.]+)', line)
             if m:
                 val = float(m.group(1))
                 if val < 1.0:
                     val *= 100  # convert to percentage
-                result['best_miou'] = val
+                best = val
+
+            # Final test score of a run with a validation split. The line that
+            # validate() logs just before it has "=" instead of ":"
+            m = re.match(r'\s*Test mIoU:\s+([0-9.]+)', line)
+            if m:
+                test = float(m.group(1)) * 100
 
             # Look for gamma
             m = re.search(r'gamma[:\s=]+([+-]?[0-9.]+)', line)
@@ -51,7 +84,19 @@ def parse_train_log(log_dir):
             if m:
                 result['pde_loss'] = float(m.group(1))
 
+    if test is not None:
+        result.update(miou=test, source='test')
+    elif best is not None:
+        result.update(miou=best, source='val' if has_val else 'best')
     return result
+
+
+def warn_if_mixed(label, sources):
+    """Warn when the runs of a group report different kinds of score."""
+    if len(set(sources)) > 1:
+        kinds = [f'{text} ({sources.count(source)} runs)' for source, text in SOURCES.items()
+                 if source in sources]
+        print(f'  WARNING: {label} mixes {" with ".join(kinds)}. They are not comparable.')
 
 
 def collect_multiseed(pattern, label):
@@ -60,11 +105,12 @@ def collect_multiseed(pattern, label):
     if not dirs:
         return None
 
-    mious = []
+    mious, sources = [], []
     for d in dirs:
         r = parse_train_log(d)
-        if r['best_miou'] is not None:
-            mious.append(r['best_miou'])
+        if r['miou'] is not None:
+            mious.append(r['miou'])
+            sources.append(r['source'])
 
     if not mious:
         return None
@@ -73,6 +119,7 @@ def collect_multiseed(pattern, label):
         'label': label,
         'n_seeds': len(mious),
         'values': mious,
+        'sources': sources,
         'mean': float(np.mean(mious)),
         'std': float(np.std(mious)),
         'min': float(np.min(mious)),
@@ -88,10 +135,11 @@ def collect_temporal_ablation(pattern_prefix, label):
         if not os.path.exists(d):
             continue
         r = parse_train_log(d)
-        if r['best_miou'] is not None:
+        if r['miou'] is not None:
             results.append({
                 'T': T,
-                'miou': r['best_miou'],
+                'miou': r['miou'],
+                'source': r['source'],
                 'gamma': r.get('gamma'),
                 'pde_loss': r.get('pde_loss'),
             })
@@ -142,7 +190,9 @@ def main():
     for name, data in flir_seeds.items():
         if data:
             print(f'  {name}: {data["mean"]:.2f} ± {data["std"]:.2f}% '
-                  f'(seeds: {data["values"]}, n={data["n_seeds"]})')
+                  f'(seeds: {data["values"]}, n={data["n_seeds"]}, '
+                  f'score: {", ".join(data["sources"])})')
+            warn_if_mixed(name, data['sources'])
         else:
             print(f'  {name}: NOT FOUND')
 
@@ -157,7 +207,9 @@ def main():
     for name, data in lc_seeds.items():
         if data:
             print(f'  {name}: {data["mean"]:.2f} ± {data["std"]:.2f}% '
-                  f'(seeds: {data["values"]}, n={data["n_seeds"]})')
+                  f'(seeds: {data["values"]}, n={data["n_seeds"]}, '
+                  f'score: {", ".join(data["sources"])})')
+            warn_if_mixed(name, data['sources'])
         else:
             print(f'  {name}: NOT FOUND')
 
@@ -169,12 +221,13 @@ def main():
         data = collect_temporal_ablation(prefix, label)
         if data and data['results']:
             print(f'\n  {label}:')
-            print(f'  {"T":>4} {"mIoU":>10} {"gamma":>10} {"PDE":>10}')
-            print(f'  {"-"*40}')
+            print(f'  {"T":>4} {"mIoU":>10} {"gamma":>10} {"PDE":>10} {"score":>6}')
+            print(f'  {"-"*47}')
             for r in data['results']:
                 g = f'{r["gamma"]:.4f}' if r['gamma'] is not None else 'N/A'
                 p = f'{r["pde_loss"]:.1f}' if r['pde_loss'] is not None else 'N/A'
-                print(f'  {r["T"]:>4} {r["miou"]:>9.2f}% {g:>10} {p:>10}')
+                print(f'  {r["T"]:>4} {r["miou"]:>9.2f}% {g:>10} {p:>10} {r["source"]:>6}')
+            warn_if_mixed(label, [r['source'] for r in data['results']])
         else:
             print(f'\n  {label}: NOT FOUND')
 

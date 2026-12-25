@@ -44,8 +44,9 @@ from dataloader.thermal_sequence_dataset import (
     ThermalSequenceDataset,
     ThermalSequenceValPre,
 )
+from tools.inspect_checkpoint import load_model_for_eval
 
-# Import SyntheticModel from train_synthetic without running main()
+# Import compute_miou from train_synthetic without running main()
 import importlib.util
 _ts_spec = importlib.util.spec_from_file_location(
     'train_synthetic',
@@ -53,7 +54,6 @@ _ts_spec = importlib.util.spec_from_file_location(
 )
 _ts = importlib.util.module_from_spec(_ts_spec)
 _ts_spec.loader.exec_module(_ts)
-SyntheticModel = _ts.SyntheticModel
 compute_miou   = _ts.compute_miou
 
 
@@ -61,7 +61,9 @@ compute_miou   = _ts.compute_miou
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _build_val_dataset(data_dir, num_frames, img_h, img_w):
+def _build_val_dataset(data_dir, num_frames, model):
+    """Test split of data_dir. Frames without a Times/ file get the spacing the model
+    was trained with."""
     mean = [0.485, 0.456, 0.406]
     std  = [0.229, 0.224, 0.225]
     setting = {
@@ -78,30 +80,17 @@ def _build_val_dataset(data_dir, num_frames, img_h, img_w):
         'class_names':    ['background', 'fruit'],
     }
     pre = ThermalSequenceValPre(mean=mean, std=std)
-    return ThermalSequenceDataset(setting, 'val', pre, num_frames)
+    return ThermalSequenceDataset(setting, 'val', pre, num_frames,
+                                  frame_interval=model.model_config['thermal_dt'])
 
 
 def _load_model(ckpt_path, num_frames, img_h, img_w, device,
                 backbone_type='stub'):
-    ckpt = torch.load(ckpt_path, map_location=device)
-    state = ckpt.get('model_state', ckpt)
-
-    # Infer temporal_pcaf from state dict keys
-    temporal_pcaf = any(k.startswith('pcaf.scales.0.temporal') for k in state)
-
-    model = SyntheticModel(
-        num_classes=2,
-        physics_hidden_dim=64,
-        physics_out_dim=64,
-        num_temporal_frames=num_frames,
-        decoder_dim=128,
-        pcaf_num_heads=4,
-        img_size=(img_h, img_w),
-        backbone_type=backbone_type,
-        temporal_pcaf=temporal_pcaf,
-    ).to(device)
-    model.load_state_dict(state, strict=False)
-    model.eval()
+    # Temporal PCAF comes from the checkpoint (model_config, or the temporal_pgca
+    # weights of older files).
+    model, _ = load_model_for_eval(
+        ckpt_path, device, passes_times=True, num_classes=2, backbone_type=backbone_type,
+        num_frames=num_frames, img_size=(img_h, img_w))
     return model
 
 
@@ -114,9 +103,10 @@ def evaluate(model, dataset, device, num_classes=2):
     for sample in dataset:
         rgb   = sample['data'].unsqueeze(0).to(device)
         therm = sample['thermal_seq'].unsqueeze(0).to(device)
+        times = sample['times'].unsqueeze(0).to(device)
         lbl   = sample['label'].numpy()
 
-        seg_out = model(rgb, therm)
+        seg_out = model(rgb, therm, times=times)
         if seg_out.shape[-2:] != lbl.shape:
             seg_out = F.interpolate(
                 seg_out, size=lbl.shape, mode='bilinear', align_corners=False
@@ -259,17 +249,20 @@ def main():
         print('  Both models loaded.\n')
 
         print('=== Building datasets ===')
-        ds_hp = _build_val_dataset(data_hp, args.num_frames, args.img_h, args.img_w)
-        ds_pa = _build_val_dataset(data_pa, args.num_frames, args.img_h, args.img_w)
-        print(f'  HeatPulse test: {len(ds_hp)} samples')
-        print(f'  Passive   test: {len(ds_pa)} samples\n')
+        # One per model: the two may have been trained with another --thermal-dt
+        hp_for_hp, hp_for_pa = (_build_val_dataset(data_hp, args.num_frames, m)
+                                for m in (model_hp, model_pa))
+        pa_for_hp, pa_for_pa = (_build_val_dataset(data_pa, args.num_frames, m)
+                                for m in (model_hp, model_pa))
+        print(f'  HeatPulse test: {len(hp_for_hp)} samples')
+        print(f'  Passive   test: {len(pa_for_pa)} samples\n')
 
         results = {}
         combos = [
-            ('hp_on_hp', model_hp, ds_hp, 'HeatPulse model → HeatPulse data (same-mode)'),
-            ('hp_on_pa', model_hp, ds_pa, 'HeatPulse model → Passive data   (cross-mode)'),
-            ('pa_on_hp', model_pa, ds_hp, 'Passive   model → HeatPulse data (cross-mode)'),
-            ('pa_on_pa', model_pa, ds_pa, 'Passive   model → Passive data   (same-mode)'),
+            ('hp_on_hp', model_hp, hp_for_hp, 'HeatPulse model → HeatPulse data (same-mode)'),
+            ('hp_on_pa', model_hp, pa_for_hp, 'HeatPulse model → Passive data   (cross-mode)'),
+            ('pa_on_hp', model_pa, hp_for_pa, 'Passive   model → HeatPulse data (cross-mode)'),
+            ('pa_on_pa', model_pa, pa_for_pa, 'Passive   model → Passive data   (same-mode)'),
         ]
 
         print('=== Evaluation ===')
@@ -321,7 +314,7 @@ def main():
         print(f'Loading model from {ckpt_path} ...')
         model = _load_model(ckpt_path, args.num_frames, args.img_h, args.img_w, device, args.backbone)
 
-        ds = _build_val_dataset(data_dir, args.num_frames, args.img_h, args.img_w)
+        ds = _build_val_dataset(data_dir, args.num_frames, model)
         print(f'Evaluating on {len(ds)} test samples ...\n')
 
         miou, per_cls = evaluate(model, ds, device)

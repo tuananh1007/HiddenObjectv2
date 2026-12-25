@@ -30,12 +30,6 @@ _ROOT  = os.path.dirname(_HERE)
 sys.path.insert(0, _ROOT)
 
 import importlib.util
-_spec = importlib.util.spec_from_file_location(
-    'train_synthetic', os.path.join(_HERE, 'train_synthetic.py'))
-_ts = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_ts)
-SyntheticModel = _ts.SyntheticModel
-
 _spec2 = importlib.util.spec_from_file_location(
     'train_rgb_baseline', os.path.join(_HERE, 'train_rgb_baseline.py'))
 _rgb = importlib.util.module_from_spec(_spec2)
@@ -46,6 +40,7 @@ RGBDeepLabV3Plus = _rgb.RGBDeepLabV3Plus
 from dataloader.thermal_sequence_dataset import (
     ThermalSequenceDataset, ThermalSequenceValPre,
 )
+from tools.inspect_checkpoint import load_model_for_eval
 
 OUT_DIR = os.path.join(_ROOT, '..', '..', 'Docs', 'IJCV_SI_HiddenObjects', 'figures')
 
@@ -60,15 +55,9 @@ GT_CMAP   = ListedColormap(['none', '#44FF44AA'])   # green overlay for GT
 def load_model(ckpt_path, backbone='vmamba_tiny', num_frames=8,
                img_h=373, img_w=548, device='cuda'):
     """Load a SyntheticModel checkpoint."""
-    ckpt = torch.load(ckpt_path, map_location=device)
-    model = SyntheticModel(
-        num_classes=2, physics_hidden_dim=64, physics_out_dim=64,
-        num_temporal_frames=num_frames, decoder_dim=128,
-        pcaf_num_heads=4, img_size=(img_h, img_w),
-        backbone_type=backbone, w_contrast=0.0,
-    ).to(device)
-    model.load_state_dict(ckpt['model_state'], strict=False)
-    model.eval()
+    model, _ = load_model_for_eval(
+        ckpt_path, device, passes_times=True, num_classes=2, backbone_type=backbone,
+        num_frames=num_frames, img_size=(img_h, img_w))
     return model
 
 
@@ -76,7 +65,7 @@ def load_rgb_model(ckpt_path, device='cuda'):
     """Load an RGB-only UNet checkpoint."""
     ckpt = torch.load(ckpt_path, map_location=device)
     model = RGBUNet(num_classes=2).to(device)
-    model.load_state_dict(ckpt['model_state'], strict=False)
+    model.load_state_dict(ckpt['model_state'], strict=True)
     model.eval()
     return model
 
@@ -85,13 +74,14 @@ def load_deeplabv3p_model(ckpt_path, device='cuda'):
     """Load an RGB-only DeepLabv3+ checkpoint."""
     ckpt = torch.load(ckpt_path, map_location=device)
     model = RGBDeepLabV3Plus(num_classes=2).to(device)
-    model.load_state_dict(ckpt['model_state'], strict=False)
+    model.load_state_dict(ckpt['model_state'], strict=True)
     model.eval()
     return model
 
 
-def make_dataset(data_dir, split='test', num_frames=8):
-    """Create a validation dataset."""
+def make_dataset(data_dir, model, split='test', num_frames=8):
+    """Create a validation dataset for one model of load_model(): samples without a
+    Times/ file get the frame spacing that model was trained with."""
     mean = [0.485, 0.456, 0.406]
     std  = [0.229, 0.224, 0.225]
     setting = {
@@ -108,7 +98,8 @@ def make_dataset(data_dir, split='test', num_frames=8):
         'class_names':    ['background', 'object'],
     }
     val_pre = ThermalSequenceValPre(mean=mean, std=std)
-    return ThermalSequenceDataset(setting, 'val', val_pre, num_frames)
+    return ThermalSequenceDataset(setting, 'val', val_pre, num_frames,
+                                  frame_interval=model.model_config['thermal_dt'])
 
 
 def predict(model, sample, device='cuda', is_rgb_only=False):
@@ -122,7 +113,8 @@ def predict(model, sample, device='cuda', is_rgb_only=False):
             seg_out = model(rgb)
         else:
             therm = sample['thermal_seq'].unsqueeze(0).to(device)
-            seg_out = model(rgb, therm)
+            times = sample['times'].unsqueeze(0).to(device)
+            seg_out = model(rgb, therm, times=times)
         if seg_out.shape[-2:] != (lH, lW):
             seg_out = F.interpolate(seg_out, size=(lH, lW),
                                     mode='bilinear', align_corners=False)
@@ -202,7 +194,7 @@ def generate_kfuji_figure(device):
         return
 
     model = load_model(ckpt, 'vmamba_tiny', num_frames=8, device=device)
-    ds = make_dataset(data_dir, num_frames=8)
+    ds = make_dataset(data_dir, model, num_frames=8)
 
     # Pick 3 diverse samples (evenly spaced)
     indices = [0, len(ds) // 3, 2 * len(ds) // 3]
@@ -249,7 +241,7 @@ def generate_occlusion_figure(device):
     phys_model = load_model(phys_ckpt, 'vmamba_tiny', num_frames=8, device=device)
     unet_model = load_rgb_model(unet_ckpt, device)
     dlv3_model = load_deeplabv3p_model(dlv3_ckpt, device) if os.path.exists(dlv3_ckpt) else None
-    ds = make_dataset(data_dir, num_frames=8)
+    ds = make_dataset(data_dir, phys_model, num_frames=8)
 
     indices = [0, len(ds) // 3, 2 * len(ds) // 3]
     rows = []
@@ -314,7 +306,10 @@ def generate_flir_figure(device):
         vmamba_xmat = load_model(vmamba_vehicle_ckpt, 'vmamba_tiny', num_frames=4,
                                   img_h=373, img_w=548, device=device)
 
-    ds = make_dataset(data_dir, num_frames=4)
+    ds = make_dataset(data_dir, vmamba_person, num_frames=4)
+    # The other models may have been trained with another frame spacing
+    ds_stub = make_dataset(data_dir, stub_person, num_frames=4) if stub_person else None
+    ds_xmat = make_dataset(data_dir, vmamba_xmat, num_frames=4) if vmamba_xmat else None
 
     indices = [0, len(ds) // 4, len(ds) // 2, 3 * len(ds) // 4]
     rows = []
@@ -332,12 +327,12 @@ def generate_flir_figure(device):
 
         row = [rgb, therm, gt_overlay]
         if stub_person is not None:
-            pred_stub = predict(stub_person, sample, device)
+            pred_stub = predict(stub_person, ds_stub[idx], device)
             stub_overlay = overlay_mask(rgb, pred_stub, [1.0, 0.6, 0.0])  # orange
             row.append(stub_overlay)
         row.append(vmamba_overlay)
         if vmamba_xmat is not None:
-            pred_xmat = predict(vmamba_xmat, sample, device)
+            pred_xmat = predict(vmamba_xmat, ds_xmat[idx], device)
             xmat_overlay = overlay_mask(rgb, pred_xmat, [0.4, 0.4, 1.0])  # blue
             row.append(xmat_overlay)
 
@@ -366,7 +361,7 @@ def generate_cart_figure(device):
 
     model = load_model(ckpt, 'vmamba_tiny', num_frames=4,
                        img_h=373, img_w=548, device=device)
-    ds = make_dataset(data_dir, num_frames=4)
+    ds = make_dataset(data_dir, model, num_frames=4)
 
     indices = [0, len(ds) // 3, 2 * len(ds) // 3]
     rows = []

@@ -104,39 +104,20 @@ def apply_threshold_per_image(cooling, label, tau):
 # ── Model inference helpers ──────────────────────────────────────────────
 
 def load_model(checkpoint_path, device, backbone='vmamba_tiny',
-               temporal_pcaf=True, num_frames=4,
+               temporal_pcaf=None, num_frames=4,
                img_h=120, img_w=160):
-    """Build SyntheticModel and load checkpoint."""
-    import torch
-    # SyntheticModel lives in tools/train_synthetic.py
-    import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        'train_synthetic', osp.join(_HERE, 'train_synthetic.py'))
-    ts = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ts)
-
-    model = ts.SyntheticModel(
-        num_classes=2,
-        physics_hidden_dim=64,
-        physics_out_dim=64,
-        num_temporal_frames=num_frames,
-        decoder_dim=128,
-        pcaf_num_heads=4,
-        img_size=(img_h, img_w),
-        backbone_type=backbone,
-        temporal_pcaf=temporal_pcaf,
-    ).to(device)
-
-    ckpt = torch.load(checkpoint_path, map_location='cpu')
-    state = ckpt.get('model_state', ckpt.get('model', ckpt))
-    state = {k.replace('module.', ''): v for k, v in state.items()}
-    model.load_state_dict(state, strict=False)
-    model.eval()
+    """Rebuild the model of a checkpoint (temporal_pcaf=None: as the checkpoint has it)."""
+    from tools.inspect_checkpoint import load_model_for_eval
+    model, _ = load_model_for_eval(
+        checkpoint_path, device, passes_times=True, num_classes=2, backbone_type=backbone,
+        num_frames=num_frames, img_size=(img_h, img_w), temporal_pcaf=temporal_pcaf)
     return model, (img_h, img_w), num_frames
 
 
-def load_val_dataset(data_dir, num_frames=4, test_file=None):
-    """Build validation dataset pointing at the right split."""
+def load_val_dataset(data_dir, num_frames=4, test_file=None, frame_interval=0.1):
+    """Build validation dataset pointing at the right split.
+
+    frame_interval: seconds between frames, for samples without a Times/ file."""
     from dataloader.thermal_sequence_dataset import (
         ThermalSequenceDataset, ThermalSequenceValPre,
     )
@@ -160,7 +141,7 @@ def load_val_dataset(data_dir, num_frames=4, test_file=None):
     preprocess = ThermalSequenceValPre(mean=mean, std=std)
 
     dataset = ThermalSequenceDataset(
-        setting, 'val', preprocess, num_frames,
+        setting, 'val', preprocess, num_frames, frame_interval=frame_interval,
     )
     return dataset
 
@@ -182,6 +163,7 @@ def model_predict_per_image(model, dataset, names, device, val_hw=None):
 
             rgb = sample['data'].unsqueeze(0).to(device)
             therm = sample['thermal_seq'].unsqueeze(0).to(device)
+            times = sample['times'].unsqueeze(0).to(device)
             label_shape = sample['label'].numpy().shape
 
             # Resize to training resolution (same as validate() in train_synthetic.py)
@@ -190,7 +172,7 @@ def model_predict_per_image(model, dataset, names, device, val_hw=None):
                 therm = F.interpolate(therm, size=val_hw, mode='bilinear', align_corners=False)
 
             with torch.backends.cudnn.flags(benchmark=False):
-                seg_out = model(rgb, therm)
+                seg_out = model(rgb, therm, times=times)
 
             # Resize back to label resolution
             if seg_out.shape[-2:] != label_shape:
@@ -351,10 +333,11 @@ def main():
     device = torch.device(f'cuda:{args.gpu}' if torch.cuda.is_available() else 'cpu')
     model, val_hw, num_frames = load_model(
         args.checkpoint, device,
-        backbone='vmamba_tiny', temporal_pcaf=True, num_frames=4,
+        backbone='vmamba_tiny', num_frames=4,
         img_h=args.img_h, img_w=args.img_w,
     )
-    dataset = load_val_dataset(args.data_dir, num_frames, args.test_file)
+    dataset = load_val_dataset(args.data_dir, num_frames, args.test_file,
+                               frame_interval=model.model_config['thermal_dt'])
 
     model_preds_dict = model_predict_per_image(
         model, dataset, names, device, val_hw=val_hw,

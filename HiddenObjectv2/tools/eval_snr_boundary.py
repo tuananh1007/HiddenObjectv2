@@ -29,16 +29,10 @@ _HERE  = os.path.dirname(os.path.abspath(__file__))
 _ROOT  = os.path.dirname(_HERE)
 sys.path.insert(0, _ROOT)
 
-import importlib.util
-_spec = importlib.util.spec_from_file_location(
-    'train_synthetic', os.path.join(_HERE, 'train_synthetic.py'))
-_ts = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_ts)
-SyntheticModel = _ts.SyntheticModel
-
 from dataloader.thermal_sequence_dataset import (
     ThermalSequenceDataset, ThermalSequenceValPre,
 )
+from tools.inspect_checkpoint import load_model_for_eval
 
 
 def compute_sample_snr(thermal_npy, label_npy, noise_std=0.3):
@@ -75,12 +69,13 @@ def evaluate_with_snr(model, val_dataset, data_dir, device, noise_std=0.3):
     for i, sample in enumerate(val_dataset):
         rgb   = sample['data'].unsqueeze(0).to(device)
         therm = sample['thermal_seq'].unsqueeze(0).to(device)
+        times = sample['times'].unsqueeze(0).to(device)
         lbl   = sample['label'].numpy()
         lH, lW = lbl.shape
 
         # Forward pass
         with torch.backends.cudnn.flags(benchmark=False):
-            seg_out = model(rgb, therm)
+            seg_out = model(rgb, therm, times=times)
         if seg_out.shape[-2:] != (lH, lW):
             seg_out = F.interpolate(seg_out, size=(lH, lW),
                                     mode='bilinear', align_corners=False)
@@ -209,15 +204,9 @@ def main():
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
     # Load model
-    ckpt_data = torch.load(args.ckpt, map_location=device)
-    model = SyntheticModel(
-        num_classes=2, physics_hidden_dim=64, physics_out_dim=64,
-        num_temporal_frames=args.num_frames, decoder_dim=128,
-        pcaf_num_heads=4, img_size=(args.img_h, args.img_w),
-        backbone_type=args.backbone, w_contrast=0.0,
-    ).to(device)
-    model.load_state_dict(ckpt_data['model_state'], strict=False)
-    model.eval()
+    model, cfg = load_model_for_eval(
+        args.ckpt, device, passes_times=True, num_classes=2, backbone_type=args.backbone,
+        num_frames=args.num_frames, img_size=(args.img_h, args.img_w))
 
     # Dataset
     mean = [0.485, 0.456, 0.406]
@@ -237,7 +226,8 @@ def main():
         'class_names':    ['background', 'object'],
     }
     val_pre = ThermalSequenceValPre(mean=mean, std=std)
-    val_ds  = ThermalSequenceDataset(setting, 'val', val_pre, args.num_frames)
+    val_ds  = ThermalSequenceDataset(setting, 'val', val_pre, args.num_frames,
+                                 frame_interval=cfg['thermal_dt'])
 
     title = args.name or f'{args.backbone} on {os.path.basename(args.data_dir)}'
     print(f'\n{"="*70}')

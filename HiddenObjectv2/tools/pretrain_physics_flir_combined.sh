@@ -9,6 +9,11 @@
 #    ──────────────────────────────────────────────────────────────
 #    Total   ≈ 21,506 samples
 #
+#  LLVIP and FLIR are used as STILL IMAGES: each frame is repeated for every time step,
+#  so dT/dt is zero and the physics loss is lowest at alpha = k = 0. On about 97% of this
+#  corpus the encoder is therefore taught to output zero, not material properties. The
+#  script keeps the documented pipeline runnable by passing --allow-static-images.
+#
 #  Prerequisites:
 #    1. LLVIP already present at datasets/LLVIP/  (see download_datasets.sh)
 #    2. FLIR ADAS v2 manually downloaded and extracted to datasets/FLIR_ADAS_v2/
@@ -130,11 +135,16 @@ mkdir -p "$(dirname "$OUT_CKPT")"
 echo "============================================================"
 echo "  Stage 1: Physics Pretraining"
 echo "============================================================"
+echo "  NOTE: LLVIP and FLIR are still images. The physics loss is degenerate on them"
+echo "        (lowest at alpha = k = 0); --allow-static-images accepts that knowingly."
 
+# --allow-static-images: LLVIP and FLIR are still images, on which the physics objective
+# is degenerate (see the header).
 "$PY" "$ROOT/tools/pretrain_physics_unlabeled.py" \
     --data-dir        "$FLIR_DIR" \
     --dataset-format  flir \
     --split           train \
+    --allow-static-images \
     --extra-dirs      "$LLVIP_DIR/infrared/train,$KFUJI_DIR" \
     --epochs          "$EPOCHS" \
     --batch-size      "$BATCH" \

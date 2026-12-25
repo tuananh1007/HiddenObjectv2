@@ -70,15 +70,17 @@ echo ""
 echo "========================================================"
 echo "Phase 3 complete.  $(date)"
 echo ""
-echo "Best mIoU summary:"
+echo "mIoU summary:"
+echo "  test:      final test score (run with a validation split)"
+echo "  selection: best score on the split that selected the checkpoint"
 echo "  Pretrain      | s42    | s43    | s44    | mean"
 for VARIANT in nopretrain flirpretrain; do
     MIOU_LIST=""
     SUM=0; N=0
     for SEED in 42 43 44; do
         LOG="logs/hiddenfruit_real_${VARIANT}_seed${SEED}/train.log"
-        BEST=$(grep "New best mIoU" "$LOG" 2>/dev/null | tail -1 | grep -oP 'mIoU=\K[0-9.]+' || echo "?")
-        MIOU_LIST="$MIOU_LIST $BEST"
+        read -r SCORE KIND <<< "$(read_score "$LOG")"
+        MIOU_LIST="$MIOU_LIST $SCORE ($KIND)"
     done
     echo "  $VARIANT | $MIOU_LIST"
 done

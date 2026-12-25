@@ -10,6 +10,16 @@ Pipeline:
   5. Accuracy comparison: FP32 mIoU vs INT8 mIoU on val set
   6. TorchScript export  (needed for Jetson C++ deployment)
 
+The exported model includes the count-guided gate, as trained. Earlier versions of this
+tool exported a private copy of the model without it, so for a checkpoint whose gate
+scalar is not zero (see tools/inspect_checkpoint.py) the mIoU and the exported files
+differ slightly from theirs.
+
+The exported files have two inputs, rgb and thermal, and none for the frame times. A
+model with the 'features' encoder is therefore exported for frames thermal_dt seconds
+apart (the value of the checkpoint), and a warning says so. The mIoU in the report is
+computed with the times of the dataset.
+
 Jetson Orin NX deployment notes (printed at end):
   - Use the ONNX file with TensorRT trtexec for FP16/INT8 engine build.
   - INT8 calibration with a representative KFuji subset gives ~1.5× further
@@ -50,79 +60,36 @@ _HERE  = os.path.dirname(os.path.abspath(__file__))
 _ROOT  = os.path.dirname(_HERE)
 sys.path.insert(0, _ROOT)
 
-from models.encoders.physics_encoder import PhysicsEncoder
-from models.fusion.pcaf              import MultiScalePCAF
-from models.decoders.physics_decoder import PhysicsDecoder
 from dataloader.thermal_sequence_dataset import (
     ThermalSequenceDataset, ThermalSequenceValPre,
 )
+from tools.inspect_checkpoint import load_model_for_eval
 
 
 # ---------------------------------------------------------------------------
-# Backbone helpers
+# Model wrapper
 # ---------------------------------------------------------------------------
-
-class StubBackbone(nn.Module):
-    CHANNELS = (64, 128, 256, 512)
-
-    def __init__(self):
-        super().__init__()
-        in_ch, stages = 6, []
-        for out_ch in self.CHANNELS:
-            stages.append(nn.Sequential(
-                nn.Conv2d(in_ch, out_ch, 3, stride=2, padding=1),
-                nn.BatchNorm2d(out_ch), nn.SiLU(inplace=True),
-            ))
-            in_ch = out_ch
-        self.stages = nn.ModuleList(stages)
-
-    def forward(self, rgb, modal_x):
-        if modal_x.shape[1] == 1:
-            modal_x = modal_x.expand(-1, 3, -1, -1)
-        x = torch.cat([rgb, modal_x], dim=1)
-        feats = []
-        for s in self.stages: x = s(x); feats.append(x)
-        return feats
-
-
-def _build_vmamba(backbone_name: str, pretrained=None):
-    """Build a VMamba backbone.  Returns (backbone, channels)."""
-    from models.encoders.dual_vmamba import vssm_tiny, vssm_small, vssm_base
-    if backbone_name == 'vmamba_tiny':
-        return vssm_tiny(pretrained=pretrained), [96, 192, 384, 768]
-    elif backbone_name == 'vmamba_small':
-        return vssm_small(pretrained=pretrained), [96, 192, 384, 768]
-    else:
-        raise ValueError(f"Unknown backbone: {backbone_name}")
-
 
 class FullModel(nn.Module):
-    """Single-forward-pass wrapper suitable for ONNX/TorchScript export."""
+    """Inference path of a trained SyntheticModel, suitable for ONNX/TorchScript export."""
 
-    def __init__(self, backbone_type, img_size, num_frames=4):
+    def __init__(self, model):
         super().__init__()
-        self.img_size = img_size
-        self.physics_encoder = PhysicsEncoder(
-            hidden_dim=64, out_dim=64, num_temporal_frames=num_frames)
-        if backbone_type == 'stub':
-            self.backbone = StubBackbone()
-            vis_ch = list(StubBackbone.CHANNELS)
-        else:
-            self.backbone, vis_ch = _build_vmamba(backbone_type)
-        self.pcaf = MultiScalePCAF(
-            physics_dim=64, vision_dims=list(reversed(vis_ch)),
-            fused_dims=[128] * 4, num_heads=4,
-        )
-        self.decoder = PhysicsDecoder(
-            in_channels_list=[128] * 4, phy_dim=64,
-            num_classes=2, decoder_dim=128, img_size=img_size,
-        )
+        self.temporal_pcaf     = model.temporal_pcaf
+        self.physics_encoder   = model.physics_encoder
+        self.count_guided_attn = model.count_guided_attn
+        self.backbone          = model.backbone
+        self.pcaf              = model.pcaf
+        self.decoder           = model.decoder
 
-    def forward(self, rgb: torch.Tensor, therm: torch.Tensor) -> torch.Tensor:
+    def forward(self, rgb: torch.Tensor, therm: torch.Tensor,
+                times: torch.Tensor = None) -> torch.Tensor:
         """
         Args:
             rgb:   [B, 3, H, W]  normalised RGB
             therm: [B, T, H, W]  thermal sequence in °C
+            times: [B, T]        frame times in seconds; None (as in the exported
+                                 files) means the checkpoint's thermal_dt apart
         Returns:
             seg:   [B, 2, H, W]  class logits (background / fruit)
 
@@ -131,11 +98,26 @@ class FullModel(nn.Module):
         PyTorch's ONNX exporter cannot represent the variable-kernel adaptive
         pool as a fixed AveragePool op.  The count and alpha/k heads are
         auxiliary outputs used only during training and are omitted here.
+        The count-guided gate is inlined for the same reason: its count head
+        pools adaptively too, and does not affect the segmentation.
         """
-        _, _, f_phy = self.physics_encoder(therm, rgb)
+        if self.temporal_pcaf:
+            _, _, f_phy, f_phy_temporal = self.physics_encoder.forward_temporal(
+                therm, rgb, times=times)
+        else:
+            _, _, f_phy = self.physics_encoder(therm, rgb, times=times)
+
+        # Inline CountGuidedSpatialAttention forward — density path only
+        gate = self.count_guided_attn
+        density = gate.density_head(f_phy)
+        mean_density = density.mean(dim=(2, 3), keepdim=True).clamp(min=1e-6)
+        f_phy = f_phy * (1.0 + gate.gamma * density / mean_density)
+
         t_frame = therm.mean(1, keepdim=True).expand(-1, 3, -1, -1)
         vis = self.backbone(rgb, t_frame)
-        fused = self.pcaf(f_phy, list(reversed(vis)))
+        vis_cf = list(reversed(vis))
+        fused = (self.pcaf(f_phy, vis_cf, f_phy_temporal) if self.temporal_pcaf
+                 else self.pcaf(f_phy, vis_cf))
 
         # Inline PhysicsDecoder forward — seg path only (skip count/alpha/k)
         dec = self.decoder
@@ -499,7 +481,8 @@ def eval_model(model, val_dataset, device='cpu'):
     for sample in val_dataset:
         rgb   = sample['data'].unsqueeze(0).to(device)
         therm = sample['thermal_seq'].unsqueeze(0).to(device)
-        seg   = model(rgb, therm)
+        times = sample['times'].unsqueeze(0).to(device)
+        seg   = model(rgb, therm, times=times)
         lbl   = sample['label'].numpy()
         lH, lW = lbl.shape
         if seg.shape[-2:] != (lH, lW):
@@ -576,15 +559,13 @@ def main():
 
     # --- Load model (FP32) --------------------------------------------------
     print(f'Loading {args.backbone} from {args.checkpoint}...')
-    model_fp32 = FullModel(
-        backbone_type=args.backbone,
-        img_size=(args.img_h, args.img_w),
-        num_frames=args.num_frames,
-    ).to(device)
-    ckpt = torch.load(args.checkpoint, map_location=device)
-    key  = 'model_state' if 'model_state' in ckpt else 'state_dict'
-    model_fp32.load_state_dict(ckpt[key], strict=False)
-    model_fp32.eval()
+    trained, cfg = load_model_for_eval(
+        args.checkpoint, device, passes_times=True, num_classes=2, backbone_type=args.backbone,
+        num_frames=args.num_frames, img_size=(args.img_h, args.img_w))
+    model_fp32 = FullModel(trained).eval()
+    if cfg['thermal_encoder'] == 'features':
+        print(f'  WARNING: the exported files have no input for the frame times. They are right '
+              f'only for frames {cfg["thermal_dt"]} s apart.')
 
     # For VMamba on CPU: selective_scan_cuda is mocked (CPU has no CUDA ext).
     # Permanently patch selective_scan_fn_v1 AND SelectiveScan → selective_scan_ref
@@ -646,7 +627,7 @@ def main():
         pre = ThermalSequenceValPre(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
         val_ds = ThermalSequenceDataset(
             setting=setting, split_name='val',
-            preprocess=pre, num_frames=args.num_frames,
+            preprocess=pre, num_frames=args.num_frames, frame_interval=cfg['thermal_dt'],
         )
         print(f'Val samples: {len(val_ds)}\n')
 

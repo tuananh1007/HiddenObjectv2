@@ -6,6 +6,10 @@ for selected samples from KFuji and FLIR Person datasets.
 
 Usage (from Code/HiddenObjectv2/):
   python tools/viz_physics_maps.py
+
+A Stage 1 checkpoint (s1_epoch_*.pth) holds a trained physics encoder and an untrained
+decoder. It is refused unless --allow-stage1 is given; the figure then has the α and k
+maps but no prediction column.
 """
 
 import os, sys, argparse
@@ -26,10 +30,10 @@ _HERE  = os.path.dirname(os.path.abspath(__file__))
 _ROOT  = os.path.dirname(_HERE)
 sys.path.insert(0, _ROOT)
 
-from models.builder import HiddenObjectsTask2
 from dataloader.thermal_sequence_dataset import (
     ThermalSequenceDataset, ThermalSequenceValPre,
 )
+from tools.inspect_checkpoint import load_model_for_eval
 
 plt.rcParams.update({
     'font.family': 'DejaVu Sans',
@@ -46,7 +50,7 @@ STD  = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 MASK_CMAP = ListedColormap(['#000000', '#FF4444'])
 
 
-def make_dataset(data_dir, num_frames=4, split='test'):
+def make_dataset(data_dir, num_frames=4, split='test', frame_interval=0.1):
     setting = {
         'rgb_root':       os.path.join(data_dir, 'RGB'),
         'rgb_format':     '.png',
@@ -64,48 +68,35 @@ def make_dataset(data_dir, num_frames=4, split='test'):
     }
     pre = ThermalSequenceValPre(mean=MEAN.tolist(), std=STD.tolist())
     return ThermalSequenceDataset(setting=setting, split_name='val',
-                                  preprocess=pre, num_frames=num_frames)
+                                  preprocess=pre, num_frames=num_frames,
+                                  frame_interval=frame_interval)
 
 
 def build_model(ckpt_path, backbone='vmamba_tiny', num_frames=4,
-                img_h=373, img_w=548, num_classes=2, device='cuda'):
-    """Build model and load checkpoint."""
-    from types import SimpleNamespace
-    cfg = SimpleNamespace(
-        backbone=f'v1_tiny',
-        image_height=img_h, image_width=img_w,
-        num_temporal_frames=num_frames,
-        physics_hidden_dim=64, physics_out_dim=64,
-        decoder_dim=128, pcaf_num_heads=4,
-        num_classes=num_classes,
-    )
-
-    if backbone == 'vmamba_tiny':
-        cfg.backbone = 'v1_tiny'
-    elif backbone == 'stub':
-        cfg.backbone = 'stub'
-
-    model = HiddenObjectsTask2(cfg=cfg, criterion=None)
-    ckpt = torch.load(ckpt_path, map_location='cpu')
-    state = ckpt if not isinstance(ckpt, dict) else ckpt.get('model_state', ckpt.get('model', ckpt.get('state_dict', ckpt)))
-    missing, unexpected = model.load_state_dict(state, strict=False)
-    print(f'  Loaded checkpoint: {len(missing)} missing, {len(unexpected)} unexpected keys')
-    model = model.to(device).eval()
-    return model
+                img_h=373, img_w=548, num_classes=2, device='cuda', allow_stage1=False):
+    """Returns (model, training stage of the checkpoint or None)."""
+    model, cfg = load_model_for_eval(
+        ckpt_path, device, passes_times=True, num_classes=num_classes, backbone_type=backbone,
+        num_frames=num_frames, img_size=(img_h, img_w), allow_stage1=allow_stage1)
+    return model, cfg['stage']
 
 
 @torch.no_grad()
-def extract_physics_maps(model, rgb_t, therm_t, device='cuda'):
-    """Run physics encoder and full model, return alpha/k maps and prediction."""
+def extract_physics_maps(model, rgb_t, therm_t, times_t, device='cuda', with_pred=True):
+    """Run the physics encoder and, if with_pred, the full model.
+
+    Returns the alpha and k maps and the prediction (None without with_pred)."""
     rgb = rgb_t.to(device)
     therm = therm_t.to(device)
+    times = times_t.to(device)
 
     # Extract physics maps
-    alpha_map, k_map, f_phy = model.physics_encoder(therm, rgb)
+    alpha_map, k_map, f_phy = model.physics_encoder(therm, rgb, times=times)
 
-    # Full forward for prediction
-    seg_out = model(rgb, therm)
-    pred = torch.argmax(seg_out, dim=1).squeeze(0).cpu().numpy().astype(np.uint8)
+    pred = None
+    if with_pred:
+        seg_out = model(rgb, therm, times=times)
+        pred = torch.argmax(seg_out, dim=1).squeeze(0).cpu().numpy().astype(np.uint8)
 
     alpha_np = alpha_map.squeeze().cpu().numpy()
     k_np = k_map.squeeze().cpu().numpy()
@@ -114,15 +105,19 @@ def extract_physics_maps(model, rgb_t, therm_t, device='cuda'):
 
 
 def visualize_grid(samples_data, out_path, title='Physics Parameter Maps'):
-    """Create a grid: RGB | Thermal | α map | k map | GT | Prediction."""
+    """Create a grid: RGB | Thermal | α map | k map | GT | Prediction.
+
+    The last column is left out if the samples have no prediction."""
     n = len(samples_data)
-    fig, axes = plt.subplots(n, 6, figsize=(14, 1.6 * n + 0.5),
+    has_pred = samples_data[0]['pred'] is not None
+    n_cols = 6 if has_pred else 5
+    fig, axes = plt.subplots(n, n_cols, figsize=(14 * n_cols / 6, 1.6 * n + 0.5),
                              gridspec_kw={'hspace': 0.02, 'wspace': 0.05})
     if n == 1:
         axes = axes[np.newaxis, :]
 
     col_titles = ['RGB', 'Thermal ($t{=}0$)', r'$\hat{\alpha}$ map',
-                  r'$\hat{k}$ map', 'Ground Truth', 'Prediction']
+                  r'$\hat{k}$ map', 'Ground Truth', 'Prediction'][:n_cols]
 
     # Collect global ranges for shared colorbars
     all_alpha = [sd['alpha'] for sd in samples_data]
@@ -149,7 +144,8 @@ def visualize_grid(samples_data, out_path, title='Physics Parameter Maps'):
         im_a = axes[i, 2].imshow(alpha, cmap='viridis', vmin=alpha_vmin, vmax=alpha_vmax)
         im_k = axes[i, 3].imshow(k_map, cmap='plasma', vmin=k_vmin, vmax=k_vmax)
         axes[i, 4].imshow(gt, cmap=MASK_CMAP, vmin=0, vmax=1)
-        axes[i, 5].imshow(pred, cmap=MASK_CMAP, vmin=0, vmax=1)
+        if has_pred:
+            axes[i, 5].imshow(pred, cmap=MASK_CMAP, vmin=0, vmax=1)
 
     for j, t in enumerate(col_titles):
         axes[0, j].set_title(t, fontsize=9, fontweight='bold')
@@ -178,6 +174,9 @@ def main():
     parser.add_argument('--dataset', default='kfuji',
                         choices=['kfuji', 'flir_person', 'heatpulse', 'lowcontrast'])
     parser.add_argument('--ckpt', default=None, help='Checkpoint path')
+    parser.add_argument('--allow-stage1', action='store_true',
+                        help='Accept a Stage 1 checkpoint. Only its physics encoder is trained, '
+                             'so the figure leaves out the prediction')
     parser.add_argument('--num-samples', type=int, default=4)
     parser.add_argument('--out-dir', default=None)
     parser.add_argument('--device', default='cuda')
@@ -235,11 +234,14 @@ def main():
                 print(f'Using checkpoint: {ckpt_path}')
 
     # Build model
-    model = build_model(ckpt_path, backbone=cfg['backbone'],
-                        num_frames=num_frames, device=args.device)
+    model, stage = build_model(ckpt_path, backbone=cfg['backbone'], num_frames=num_frames,
+                               device=args.device, allow_stage1=args.allow_stage1)
+    if stage == 1:
+        print('Stage 1 checkpoint: only the α and k maps are shown, no prediction.')
 
     # Build dataset
-    ds = make_dataset(data_dir, num_frames=num_frames)
+    ds = make_dataset(data_dir, num_frames=num_frames,
+                      frame_interval=model.model_config['thermal_dt'])
 
     # Select samples (evenly spaced)
     n = min(args.num_samples, len(ds))
@@ -269,11 +271,13 @@ def main():
         # Extract physics maps
         rgb_t = sample['data'].unsqueeze(0)
         therm_t = sample['thermal_seq'].unsqueeze(0)
-        alpha, k_map, pred = extract_physics_maps(model, rgb_t, therm_t, args.device)
+        alpha, k_map, pred = extract_physics_maps(
+            model, rgb_t, therm_t, sample['times'].unsqueeze(0), args.device,
+            with_pred=stage != 1)
 
-        # Resize raw images to match prediction size
-        pred_h, pred_w = pred.shape
-        rgb_raw = np.array(Image.fromarray(rgb_raw).resize((pred_w, pred_h)))
+        # Resize raw images to match the prediction (or, without one, the α map)
+        out_h, out_w = (alpha if pred is None else pred).shape
+        rgb_raw = np.array(Image.fromarray(rgb_raw).resize((out_w, out_h)))
         gt = sample['label'].numpy().astype(np.uint8)
 
         samples_data.append({

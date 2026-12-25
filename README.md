@@ -58,7 +58,8 @@ This repository provides the official implementation of **HiddenObject** — a p
     │   ├── thermal_sequence_dataset.py    # v2 temporal sequences
     │   └── RGBXDataset.py                 # v1 RGB-X pairs
     ├── tools/                             ← dataset prep, eval, visualization
-    └── scripts/                           ← experiment runner shell scripts
+    ├── scripts/                           ← experiment runner shell scripts, sanity suite
+    └── tests/                             ← unit tests (CPU, no downloads)
 ```
 
 ---
@@ -112,6 +113,11 @@ python tools/smoke_test.py --device cuda
 To verify without a GPU:
 ```bash
 python tools/smoke_test.py --device cpu
+```
+
+The unit tests need no GPU, VMamba or dataset either, and take one to two minutes on four CPU cores:
+```bash
+python -m pytest tests -q
 ```
 
 ### Step 5 — Download the VMamba ImageNet weights
@@ -194,6 +200,38 @@ python tools/generate_synthetic_data.py \
     --out-dir datasets/HiddenFruits_SynTrain
 ```
 
+#### Options for a sound evaluation
+
+These options are off by default, so the commands above build the data as before.
+
+```bash
+# Synthetic data with a validation split, on which the trainer selects its checkpoint.
+# The train and test samples are the same as without --n-val
+python tools/generate_synthetic_data.py \
+    --mode heat_pulse --n-train 200 --n-val 50 --n-test 50 --frames 8 \
+    --out-dir datasets/HiddenFruits_HeatPulse_Val
+
+# KFuji: keep the dataset's own validation list in val.txt instead of merging it into test.txt;
+# stop if a sample has no infrared channel instead of using the green channel
+python tools/prepare_kfuji.py \
+    --kfuji-dir "datasets/preprocessed data" \
+    --out-dir datasets/KFuji_HiddenFruits_Ellipse_Val --mask-type ellipse \
+    --val-split --strict-ir
+
+# FLIR: whole videos go to train or test, the same for both subsets; the Person subset labels
+# only persons and the Vehicle subset only vehicles
+python tools/prepare_flir_adas_thermal.py \
+    --flir-root datasets/FLIR_ADAS_v2 --out-root datasets_by_video \
+    --height 373 --width 548 --split-by-video --class-specific-labels
+
+# IRTPVC, read from datasets/IRTPVC: seconds between two source frames. 1.0 is a placeholder: set your camera's interval
+python tools/prepare_new_datasets.py --dataset irtpvc --irtpvc-frame-interval 1.0
+```
+
+- **FLIR without `--split-by-video`:** every video is cut at 80% of its sequences. Consecutive sequences overlap, so train and test share frames and videos. The two subsets are cut separately, so a Person training sequence can be a Vehicle test sequence. By default, both subsets also label every annotated object, of any class.
+- **KFuji thermal frames are simulated from the label mask**: a blurred copy of the mask is added to a static image. The label is therefore part of the input, and a high score does not show that hidden fruit can be detected.
+- **Scenes from `tools/generate_synthetic_data.py` have no occluding layer.** `--occlude-rgb` only leaves the fruit out of the RGB image.
+
 The experiment scripts read the folders below. `HiddenFruits_HeatPulse`, `_Passive` and `_LowContrast` can be regenerated with `tools/generate_synthetic_data.py`; the release does not record the sample counts and image sizes used for the paper. The generator writes into the output folder without asking, so do not point it at a downloaded copy.
 
 | Folder | How to get it |
@@ -222,9 +260,18 @@ datasets/<DatasetName>/
 │           OR <sample_id>/<frame>.png  16-bit FLIR PNGs (converted automatically)
 ├── Label/     <sample_id>.png          integer mask (0=background, 1=object)
 ├── Counts/    <sample_id>.txt          (optional) integer object count per sample
+├── Times/     <sample_id>.npy          (optional) float32 [T], time of each frame in seconds
+├── Truth/     <sample_id>.npz          (synthetic data only) true alpha [H×W], k [H×W] and T_amb
 ├── train.txt                           one sample ID per line
+├── val.txt                             (optional) selects the checkpoint
 └── test.txt
 ```
+
+- **`Times/`** holds seconds from the first frame, strictly increasing, one entry per stored thermal frame. Uneven spacing is allowed. Without the file, frames are taken as `--thermal-dt` seconds apart (default 0.1). The physics loss and the `features` encoder use these times. Both trainers and the evaluation tools read them; the evaluation tools take the spacing for samples without the file from the checkpoint. The synthetic generator and the IRTPVC preparation write them; `tools/rescale_thermal_contrast.py` carries them over.
+  - **Datasets without `Times/`** (downloaded copies, FLIR, and everything generated before the generator wrote times) are read as 0.1 s per frame. The low-contrast scenes are 0.5 s apart, so pass `--thermal-dt 0.5` for a copy without `Times/`. FLIR frames are also about 0.5 s apart: the FLIR commands below use 0.1 s, which reproduces the released runs, and `--thermal-dt 0.5` is the physical value.
+- **`Truth/`** is not read by the trainer. It is there to compare predicted α and k maps with the simulated ones.
+- **`val.txt`**: if it exists, `tools/train_synthetic.py` selects `best.pth` on it and scores the test split once, after training. Without it the test split selects the checkpoint, the reported score is biased upwards, and the log says so. `train_privacy.py` does the same with the fruit dataset (`--val-file` names another list) and stops if the validation list shares samples with `train.txt` or `test.txt`; the other trainer only warns about that.
+- **Label value 255** is ignored by the trainer (`tools/train_synthetic.py`), the trivial baselines, the time controls and `tools/metrics.py`. The other evaluation scripts do not all handle it, so do not rely on it there. No preparation tool writes 255.
 
 ---
 
@@ -270,29 +317,51 @@ python tools/train_synthetic.py \
 ### 2-Stage Training Pipeline
 
 **Stage 1 — Self-Supervised Physics Pre-Training**
-Only the PhysicsEncoder is trained using the PDE residual loss (no segmentation labels):
+Only the PhysicsEncoder is trained using the PDE residual loss (no segmentation labels), the mean over pixels and interior frames of one squared residual:
 
 ```
-L_PDE = |∂T/∂t − α(x,y)∇²T| + |∂T/∂t + k(x,y)(T − T_amb)|
+L_PDE = mean( [ ∂T/∂t − α(x,y) ∇²T + k(x,y) (T − T_amb) ]² )
 ```
+
+The code adds two small terms: spatial smoothness of α and k (weight 0.01), and a penalty when they leave a plausible range (weight 0.001). Image borders are treated as zero-flux. With fewer than 3 frames there is no time derivative and all of these terms are zero.
 
 **Stage 2 — Joint Fine-Tuning**
 All modules trained end-to-end:
 ```
 L = L_seg + λ_pde * L_PDE + λ_count * L_count
 ```
+`tools/train_synthetic.py` uses λ_pde = 0.1 (`--w-pde`) and λ_count = 0.05, the latter for each of the two count heads. Samples without a count file do not train the count heads.
+
+### Does the Model Use Time?
+
+**With the default settings, no: the output does not depend on the order of the frames.** The thermal branch of the PhysicsEncoder has three modes, chosen with `--thermal-encoder`:
+
+| Mode | What it computes | Frame order | Frame times |
+|------|------------------|-------------|-------------|
+| `per_frame` (default, the released behaviour) | The same 2D convolutions on every frame, then the average over frames | not used | not used |
+| `factored3d` | (2+1)D convolutions that mix neighbouring frames, then the average | used | not used |
+| `features` | Mean, slope, curvature, decay rate and Laplacian of each pixel, all bounded, then the 2D convolutions once | used | used |
+
+The decay rate in `features` comes from a weighted straight-line fit to the logarithm of the temperature above ambient, using the frame times. It cannot resolve rates much above one per frame interval (about 0.8 per second on an evenly spaced clip of 8 frames over 31 s), it is zero for pixels that stay within 0.5 °C of ambient, and with heat conduction it is an effective rate, not Newton's k.
+
+A `per_frame` model can still gain from several frames, because averaging removes noise. The physics loss does use frame order and times in every mode, but only as a training signal. `features` cannot be combined with `--temporal-pcaf`. `--temporal-pcaf` does not make a `per_frame` model sensitive to order: its attention over the frames has no notion of their position. Weights of one mode do not fit another.
+
+The config-driven `train.py` always builds the default `per_frame` encoder: its model builder has no option for the mode, and frame times reach its physics loss only.
+
+Whether `factored3d` or `features` is more accurate has not been measured on the paper's datasets; the results below are not from these modes.
 
 ### Training Commands
 
-`tools/train_synthetic.py` is the trainer the experiment scripts use, for synthetic and real data alike. The commands below are taken from those scripts. Each run writes `train.log` to `--log-dir` and checkpoints to `<log-dir>/ckpt/`: `best.pth` (highest mIoU on `test.txt`; the trainer has no separate validation split) and `s2_epoch_<N>.pth`.
+`tools/train_synthetic.py` is the trainer the experiment scripts use, for synthetic and real data alike. The commands below are taken from those scripts. Each run writes `train.log` to `--log-dir` and checkpoints to `<log-dir>/ckpt/`: `best.pth` (highest mIoU on `val.txt` if the dataset has one, otherwise on `test.txt`) and `s2_epoch_<N>.pth`.
 
-`--stage2-only <checkpoint>` skips Stage 1 and starts from an existing Stage 1 physics checkpoint. Build the two used by the KFuji and FLIR runs first:
+`--stage2-only <checkpoint>` skips Stage 1 and starts from an existing Stage 1 physics checkpoint. It stops if a tensor of the physics encoder is missing from the checkpoint or has another shape, so the checkpoint must come from the same `--thermal-encoder` (`tools/pretrain_physics_unlabeled.py` has that flag too; default `per_frame`). Build the two used by the KFuji and FLIR runs first:
 
 ```bash
 # LLVIP + KFuji → logs/physics_pretrain_combined/physics_encoder.pth
 python tools/pretrain_physics_unlabeled.py \
     --data-dir datasets/LLVIP --dataset-format llvip \
     --extra-dirs datasets/KFuji_HiddenFruits_Ellipse \
+    --allow-static-images \
     --epochs 50 --batch-size 4 --crop-h 256 --crop-w 256 \
     --out-ckpt logs/physics_pretrain_combined/physics_encoder.pth
 
@@ -301,6 +370,8 @@ bash tools/pretrain_physics_flir_combined.sh
 ```
 
 The first command is the one `tools/download_datasets.sh` prints ("Option A"). The two datasets differ in image size, so a crop is required: without one, a batch that mixes them fails. The 256×256 crop is the one `tools/pretrain_physics_flir_combined.sh` uses; the release does not record which crop the original checkpoint was trained with.
+
+**Why `--allow-static-images`?** LLVIP and FLIR are used as still images: one frame is repeated for every time step. ∂T/∂t is then zero everywhere, and the physics loss is lowest at α = k = 0. Pre-training on them teaches the encoder to output zero, not material properties. The tool refuses such data unless this flag is given. The flag keeps the documented pipeline runnable; it does not make the objective meaningful. Recorded sequences (`--dataset-format kfuji`: RGB + `Thermal/` folders) do not need it.
 
 ```bash
 # KFuji, VMamba-Tiny (from scripts/run_all_full_res.sh)
@@ -352,7 +423,40 @@ python tools/train_synthetic.py \
 
 The original HiddenFruits_Real command was not released; the one above is reconstructed from the phase 2 and phase 3 scripts. The settings of its CitrusFarm Stage 1 checkpoint are not recorded either; the [code README](HiddenObjectv2/README.md) gives a pre-training command with the tool's default settings. No released script trains VMamba on HiddenFruits_HeatPulse.
 
-**`train.py`** is a separate, config-driven trainer. It takes its dataset, backbone, schedule and log folder from `configs/config_hiddenfruits.py` (by default `datasets/HiddenFruits`, the `v1_small` backbone and 500 epochs) and accepts only `--ablate_alpha`, `--ablate_k`, `-d/--devices`, `-c/--continue`, `--local-rank`, `-p/--port` and `-n/--dataset_name`; the dataset name is ignored. Edit the config to change anything else. An epoch runs `num_train_imgs // batch_size + 1` iterations, or one pass over the training set if that is shorter. `python tools/generate_synthetic_data.py --n-train 1000 --n-test 200 --height 480 --width 640 --frames 8` writes a set of the configured size to `datasets/HiddenFruits`. Checkpoints are written during Stage 2 only, and a run keeps only its best epoch (`epoch-<N>.pth`, with `epoch-last.pth` linked to it); `--continue <checkpoint>` resumes from one, skipping Stage 1. Runs share one log folder, so move or delete old checkpoints before starting a new run without `--continue`. The checkpoint records the `--ablate_alpha` / `--ablate_k` setting, and a resume with different flags is refused. The `v1_small` backbone looks for its ImageNet weights at `pretrained/vmamba/vssmsmall_dp03_ckpt_epoch_238.pth`. Unlike `tools/train_synthetic.py`, `train.py` can use several GPUs:
+#### Trainer flags for controls and ablations
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--thermal-encoder {per_frame,factored3d,features}` | `per_frame` | Thermal branch, see [above](#does-the-model-use-time) |
+| `--thermal-dt S` | 0.1 | Seconds between stored frames, for samples without a `Times/` file. Use 0.5 for low-contrast scenes without `Times/`; see [Dataset Format](#dataset-format) for FLIR |
+| `--w-pde W` | 0.1 | Weight of the physics loss in Stage 2. 0 switches it off |
+| `--time-mode {none,shuffle,reverse,repeat_first,repeat_mean}` | `none` | Control: change the frames of every split and leave their times as they are |
+| `--fix-gamma0` | off | Keep the count-guided gate at zero, which makes it an identity |
+| `--val-file FILE` | `val.txt` if it exists | Split that selects `best.pth` |
+| `--moco-legacy-init` | off | With `--use-moco`: leave the momentum encoder at its random initialisation when Stage 2 starts, as [earlier versions did](#numbers-that-differ-from-earlier-versions) |
+| `--allow-partial-pretrain` | off | Let `--stage2-only` start although part of the physics encoder is not in the checkpoint |
+
+Checkpoints store the model settings (`model_config`), and the evaluation tools rebuild the model from them. The log gives the object IoU (`IoU_fruit`) beside each mIoU.
+
+```bash
+# Time-aware encoder on data with a validation split (see "Options for a sound evaluation")
+python tools/train_synthetic.py \
+    --data-dir datasets/HiddenFruits_HeatPulse_Val \
+    --backbone stub --thermal-encoder features --num-frames 8 \
+    --stage1-epochs 20 --stage2-epochs 30 --batch-size 8 \
+    --log-dir logs/heat_pulse_features_seed42
+
+# The same run on shuffled frames. If it scores as well, frame order does not help
+python tools/train_synthetic.py \
+    --data-dir datasets/HiddenFruits_HeatPulse_Val \
+    --backbone stub --thermal-encoder features --num-frames 8 \
+    --stage1-epochs 20 --stage2-epochs 30 --batch-size 8 \
+    --time-mode shuffle --log-dir logs/heat_pulse_features_shuffle_seed42
+```
+
+#### The config-driven trainer
+
+**`train.py`** is a separate, config-driven trainer. It takes its dataset, backbone, schedule and log folder from `configs/config_hiddenfruits.py` (by default `datasets/HiddenFruits`, the `v1_small` backbone and 500 epochs) and accepts only `--ablate_alpha`, `--ablate_k`, `-d/--devices`, `-c/--continue`, `--local-rank`, `-p/--port` and `-n/--dataset_name`; the dataset name is ignored. Edit the config to change anything else. It reads `Times/` like the other trainer; samples without it are taken as `thermal_dt` (in the config) seconds per frame. An epoch runs `num_train_imgs // batch_size + 1` iterations, or one pass over the training set if that is shorter. `python tools/generate_synthetic_data.py --n-train 1000 --n-test 200 --height 480 --width 640 --frames 8` writes a set of the configured size to `datasets/HiddenFruits`. Checkpoints are written during Stage 2 only, and a run keeps only its best epoch (`epoch-<N>.pth`, with `epoch-last.pth` linked to it); `--continue <checkpoint>` resumes from one, skipping Stage 1. Runs share one log folder, so move or delete old checkpoints before starting a new run without `--continue`. The checkpoint records the `--ablate_alpha` / `--ablate_k` setting, and a resume with different flags is refused. The `v1_small` backbone looks for its ImageNet weights at `pretrained/vmamba/vssmsmall_dp03_ckpt_epoch_238.pth`. Unlike `tools/train_synthetic.py`, `train.py` can use several GPUs:
 
 ```bash
 # Single GPU
@@ -393,11 +497,60 @@ The scripts depend on datasets and checkpoints that other commands produce. Each
 
 ---
 
+## Checks Before Trusting a Result
+
+A high score supports the method only if a trivial rule cannot reach it. Run the suite on every dataset, and on every checkpoint you report:
+
+```bash
+# Dataset alone: how far does one threshold get? (CPU)
+bash scripts/run_sanity_suite.sh datasets/HiddenFruits_HeatPulse
+
+# Dataset and checkpoint: does the model beat the threshold, and does it use time?
+bash scripts/run_sanity_suite.sh datasets/HiddenFruits_HeatPulse \
+    logs/compare_heat_pulse_full/ckpt/best.pth
+```
+
+It prints one summary with four checks and writes the details to `logs/sanity/<dataset>/`. The limits are conventions; the header of the script explains them and how to change them.
+
+| Check | It fails when | What a failure means |
+|-------|---------------|----------------------|
+| DATASET | One threshold, chosen on the training labels, reaches 90% object IoU | The data is solved without learning. It cannot support a claim about learned physics |
+| MODEL | The model is less than 5 points of object IoU above that threshold | Do not use this dataset as evidence for the model |
+| FRAME ORDER | Neither reversing nor shuffling the frames costs 1 point | The result does not depend on frame order. A `per_frame` model always fails |
+| TIME | Replacing every frame by the average frame costs less than 1 point | The model needs one average frame, not thermal dynamics |
+
+- **Threshold baselines** (`tools/eval_trivial_baseline.py --extended`) try label-free signals: the first, last and mean frame minus the image median, the same after a blur, and first minus last. The threshold is chosen on the training labels (a fair competitor) and on the test labels (an upper bound).
+- **Time controls** (`tools/eval_time_controls.py`) change the frames of a trained model at test time. A drop shows that the model is sensitive to time, not that time makes it better. For that, train again with `--time-mode shuffle` and `--time-mode repeat_mean` and compare several seeds.
+- **Report the object IoU.** mIoU averages in the background: with 2% object pixels, a model that finds nothing still scores 49% mIoU.
+- **Check what a file contains** before comparing checkpoints. `tools/inspect_checkpoint.py` prints the stored settings and scores, the encoder type, whether temporal PCAF weights are present, and the value of the gate scalar γ:
+
+```bash
+python tools/inspect_checkpoint.py logs/compare_heat_pulse_full/ckpt/best.pth
+```
+
+### Known Faults, Documented but Not Fixed
+
+- **Synthetic data:** the generator's Laplacian treats the image border differently from the physics loss, so the residual at the border of generated data is not exactly zero at the true parameters.
+- **FLIR preparation** writes no `Times/`; pass `--thermal-dt` instead.
+
+### Numbers That Differ from Earlier Versions
+
+- **`--use-moco` runs:** the momentum encoder used to keep its random initialisation when Stage 2 started after Stage 1 or `--stage2-only`. It is now copied from the trained encoder at that point, so these runs give other results than before. `--moco-legacy-init` reproduces the earlier start of Stage 2; the change of the physics loss below applies either way. The experiment scripts keep their commands, so the MoCo runs of `scripts/run_all_full_res.sh` use the new behaviour.
+- **`train_privacy.py`** selects `best.pth` on `val.txt` if the fruit dataset has one, and reports the test score of that checkpoint once. Its person frames now come from the FLIR `train.txt`; they used to come from the `test.txt` that `evaluate_privacy.py` scores.
+- **Physics loss:** the image border is now treated as zero-flux in the loss (it was padded with zeros), so loss values, and models trained with the loss, differ from earlier versions.
+- **`tools/eval_tta.py`, `tools/export_edge.py` and `tools/generate_sample_viz.py`** used to run a copy of the model without the count-guided gate. They now run the trained model with it, so their numbers change slightly for checkpoints whose gate scalar γ is not zero.
+- **Frame times:** where a dataset has `Times/`, or stored sequences are resampled to another number of frames, the physics loss uses the real spacing of the frames. It used to assume 0.1 s in every case.
+- **Count losses:** samples without a count file (count -1) no longer train the count heads.
+- **PVC-Infrared preparation:** `tools/prepare_new_datasets.py` selects frames over the whole sequence. It used to keep frames 0, 1, 3, 4, 6, 8, 10 and 13 of 32, so a newly prepared copy differs from an earlier one.
+- **Physics pretraining:** `--extra-dirs` folders with a `train.txt` contribute only their training sequences (they used to contribute every sequence, test ones included), and with cropping the RGB crop is read from the RGB image (it used to be read from the infrared image). Checkpoints pretrained with the documented commands therefore differ from earlier ones.
+
+---
+
 ## Evaluation
 
 ### Standard Evaluation
 
-Checkpoints from `tools/train_synthetic.py` are evaluated with the `tools/eval_*.py` scripts:
+Checkpoints from `tools/train_synthetic.py` are evaluated with the `tools/eval_*.py` scripts. They load every weight or stop: a wrong `--backbone` or an incomplete file ends with a list of the differences. Another image size or number of frames than in training is used as given, with a warning. Two kinds of file are refused: Stage 1 checkpoints (`s1_epoch_*.pth`), whose decoder is untrained (use `best.pth` or an `s2_epoch_*.pth`), and checkpoints of `train.py`, which `eval.py` evaluates.
 
 ```bash
 # FLIR Person, in-domain (from scripts/run_ijcv_eval_flir_detailed.sh)
@@ -447,7 +600,9 @@ python tools/eval_snr_boundary.py \
     --backbone vmamba_tiny --img-h 373 --img-w 548 --num-frames 4 \
     --out-json logs/snr_boundary_flir_person.json
 
-# Adversarial robustness, FGSM and PGD (from scripts/run_ijcv_eval_adversarial_flir.sh)
+# Adversarial robustness, FGSM and PGD (from scripts/run_ijcv_eval_adversarial_flir.sh).
+# Only the thermal input is attacked. On FLIR the RGB input is a copy of the first thermal
+# frame, so the model keeps a clean copy; add --attack-rgb to attack that too
 python tools/eval_adversarial.py \
     --ckpt logs/multiseed_flir_person_seed42/ckpt/s2_epoch_030.pth \
     --data-dir datasets_hr/FLIR_ADAS_Person \

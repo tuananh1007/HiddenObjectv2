@@ -83,7 +83,19 @@ def load_physics_encoder(device):
                  if k.startswith('physics_encoder.')}
     else:
         state = ckpt
-    enc.load_state_dict(state, strict=False)
+    missing, unexpected = enc.load_state_dict(state, strict=False)
+    n_all = len(enc.state_dict())
+    print(f'  physics_encoder: {n_all - len(missing)} of {n_all} tensors loaded')
+    # temporal_proj is absent from older encoder files and not used here
+    needed = [k for k in missing if not k.startswith('temporal_proj.')]
+    if needed:
+        raise RuntimeError(f'{ckpt_path} lacks {len(needed)} physics encoder tensors, which would '
+                           f'stay random: {", ".join(needed[:5])}{", ..." if len(needed) > 5 else ""}')
+    if missing:
+        print(f'  Not in the checkpoint and not used here: {", ".join(missing)}')
+    if unexpected:
+        print(f'  WARNING: {len(unexpected)} tensors of the checkpoint were not used: '
+              f'{", ".join(unexpected[:5])}{", ..." if len(unexpected) > 5 else ""}')
     enc.eval()
     return enc, ckpt_path
 

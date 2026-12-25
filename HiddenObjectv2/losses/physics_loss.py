@@ -7,8 +7,11 @@ The encoder is trained to minimize the residual of the heat diffusion equation
     ∂T(x,y,t)/∂t = alpha(x,y) ∇²T(x,y,t) − k(x,y) (T(x,y,t) − T_amb)   [Eq. 2]
 
 where:
-    ∇²  is the discrete spatial Laplacian (5-point stencil)
-    ∂/∂t is approximated with central finite differences (interior frames)
+    ∇²  is the discrete spatial Laplacian (5-point stencil, zero-flux borders:
+        the image is extended by replicating its edge pixels)
+    ∂/∂t is approximated at interior frames with the three-point formula, which
+        accepts non-uniform frame times and equals the central difference when
+        the frames are evenly spaced
 
 Training signal:
   This loss provides a self-supervised training signal on *unlabeled* thermal
@@ -29,6 +32,36 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def prepare_times(times: torch.Tensor, B: int, T: int, ref: torch.Tensor) -> torch.Tensor:
+    """
+    Check frame time stamps and return them as [B, T] on the device and dtype of ``ref``.
+
+    Args:
+        times: [T] (shared by the batch) or [B, T], seconds, strictly increasing.
+        B, T:  Batch size and number of frames of the sequence they describe.
+        ref:   Tensor whose device and floating dtype the result takes.
+    Raises:
+        ValueError if the shape is wrong, or the times are not finite or do not
+        strictly increase.
+    """
+    times = torch.as_tensor(times)
+    if times.dim() == 1:
+        times = times.unsqueeze(0)
+    if times.dim() != 2 or times.shape[1] != T or times.shape[0] not in (1, B):
+        raise ValueError(
+            f'times must have shape [{T}] or [{B}, {T}] (one entry per frame), '
+            f'got {tuple(times.shape)}'
+        )
+    times = times.to(device=ref.device, dtype=ref.dtype).expand(B, T)
+    # An infinite last entry would pass the comparison, so finiteness is checked too.
+    if not bool(torch.isfinite(times).all()) or not bool((times[:, 1:] > times[:, :-1]).all()):
+        raise ValueError(
+            f'times must be finite and strictly increasing within each sequence, '
+            f'got {times.tolist()}'
+        )
+    return times
+
+
 class PDEResidualLoss(nn.Module):
     """
     Computes the heat-equation PDE residual loss from a thermal sequence
@@ -38,15 +71,25 @@ class PDEResidualLoss(nn.Module):
         ∂T/∂t = alpha * ∇²T − k * (T − T_amb)
 
     Numerically:
-        ∂T/∂t  ≈ (T[t+1] − T[t-1]) / (2·dt)          central differences
-        ∇²T    ≈ Σ_neighbor(T) − 4·T / dx²             5-point Laplacian
+        ∂T/∂t  ≈ (h1·(T[t+1]−T[t])/h2 + h2·(T[t]−T[t-1])/h1) / (h1+h2)
+                 with h1, h2 the intervals before and after frame t; for equal
+                 intervals this is (T[t+1] − T[t-1]) / (2·dt)
+        ∇²T    ≈ (Σ_neighbor(T) − 4·T) / dx²           5-point Laplacian
+
+    Image borders are treated as zero-flux: edge pixels are replicated. (Padding
+    with zeros would put a 0-degree neighbour next to every edge pixel.)
 
     The loss is the mean squared PDE residual over all interior time steps
     and all spatial locations:
         L_pde = E_{x,y,t} [ (∂T/∂t − alpha·∇²T + k·(T−T_amb))² ]
 
+    The loss is always computed in float32 (float64 for a float64 sequence), also
+    under autocast: near 25 degrees half precision has steps of about 0.016 degree,
+    as large as the frame-to-frame and pixel-to-pixel differences it would take.
+
     Args:
-        dt:                Time interval between frames (seconds).
+        dt:                Time interval between frames (seconds), used when
+                           forward() is not given the frame times.
         dx:                Spatial resolution (mm/pixel); used for Laplacian
                            normalization (can leave at 1.0 if unknown).
         smoothness_weight: Weight for spatial smoothness of alpha, k maps.
@@ -95,37 +138,50 @@ class PDEResidualLoss(nn.Module):
 
     def _laplacian(self, T_frame: torch.Tensor) -> torch.Tensor:
         """
-        Compute discrete Laplacian ∇²T for a batch of single-channel frames.
+        Compute discrete Laplacian ∇²T for a batch of single-channel frames,
+        with replicated edge pixels (zero-flux borders).
 
         Args:
             T_frame: [B, 1, H, W]
         Returns:
             lap:     [B, 1, H, W]
         """
-        return F.conv2d(T_frame, self.laplacian_kernel, padding=1)
+        T_frame = F.pad(T_frame, (1, 1, 1, 1), mode='replicate')
+        return F.conv2d(T_frame, self.laplacian_kernel.to(T_frame.dtype))
 
-    def _temporal_deriv(self, T_seq: torch.Tensor) -> torch.Tensor:
+    def _temporal_deriv(self, T_seq: torch.Tensor, times: torch.Tensor = None) -> torch.Tensor:
         """
-        Central-difference temporal derivative ∂T/∂t for interior frames.
+        Temporal derivative ∂T/∂t at the interior frames.
 
         Args:
             T_seq:  [B, T, H, W]
+            times:  [B, T] strictly increasing seconds, or None for frames
+                    evenly spaced by self.dt.
         Returns:
             dT_dt:  [B, T-2, H, W]  (interior frames only)
         """
-        return (T_seq[:, 2:] - T_seq[:, :-2]) / (2.0 * self.dt)
+        if times is None:
+            return (T_seq[:, 2:] - T_seq[:, :-2]) / (2.0 * self.dt)
+        # Derivative at t_i of the parabola through frames i-1, i, i+1: the two
+        # one-sided slopes, each weighted by the length of the *other* interval.
+        h     = (times[:, 1:] - times[:, :-1])[:, :, None, None]   # [B, T-1, 1, 1]
+        slope = (T_seq[:, 1:] - T_seq[:, :-1]) / h                 # [B, T-1, H, W]
+        h1, h2 = h[:, :-1], h[:, 1:]
+        return (h2 * slope[:, :-1] + h1 * slope[:, 1:]) / (h1 + h2)
 
     def _smoothness(self, param: torch.Tensor) -> torch.Tensor:
         """
-        Spatial smoothness loss via gradient magnitude.
+        Spatial smoothness loss via gradient magnitude. Edge pixels are
+        replicated, so a constant map has zero loss everywhere.
 
         Args:
             param: [B, 1, H, W]
         Returns:
             scalar loss
         """
-        gx = F.conv2d(param, self.sobel_x, padding=1)
-        gy = F.conv2d(param, self.sobel_y, padding=1)
+        param = F.pad(param, (1, 1, 1, 1), mode='replicate')
+        gx = F.conv2d(param, self.sobel_x.to(param.dtype))
+        gy = F.conv2d(param, self.sobel_y.to(param.dtype))
         return (gx ** 2 + gy ** 2).mean()
 
     @staticmethod
@@ -153,6 +209,7 @@ class PDEResidualLoss(nn.Module):
         alpha: torch.Tensor,
         k: torch.Tensor,
         T_amb: torch.Tensor = None,
+        times: torch.Tensor = None,
     ):
         """
         Compute total physics loss.
@@ -166,15 +223,30 @@ class PDEResidualLoss(nn.Module):
             T_amb:  [B, 1, H, W] or None.
                     Ambient temperature.  If None, estimated as the mean
                     temperature of the last frame (coolest → closest to ambient).
+            times:  [B, T] or [T] frame times in seconds, strictly increasing
+                    (ValueError otherwise). If None, frames are self.dt apart.
 
         Returns:
             total_loss:  Scalar tensor for backpropagation.
             losses_dict: Dict of individual loss values (for logging).
+
+        With fewer than 3 frames there is no interior frame and every term is zero.
         """
+        # Full precision whatever the caller's autocast state (see the class docstring)
+        dtype = torch.float64 if T_seq.dtype == torch.float64 else torch.float32
+        with torch.autocast(device_type=T_seq.device.type, enabled=False):
+            return self._loss(
+                T_seq.to(dtype), alpha.to(dtype), k.to(dtype),
+                None if T_amb is None else T_amb.to(dtype), times)
+
+    def _loss(self, T_seq, alpha, k, T_amb, times):
+        """Body of forward(), with every input in one floating type and autocast off."""
         B, T, H, W = T_seq.shape
+        if times is not None:
+            times = prepare_times(times, B, T, T_seq)
 
         if T < 3:
-            # Need at least 3 frames for central differences
+            # Need at least 3 frames for the three-point time derivative
             zero = T_seq.new_zeros(())
             return zero, {'pde': 0.0, 'smooth': 0.0, 'range': 0.0, 'total': 0.0}
 
@@ -186,7 +258,7 @@ class PDEResidualLoss(nn.Module):
         # ------------------------------------------------------------------
         # PDE residual loss
         # ------------------------------------------------------------------
-        dT_dt     = self._temporal_deriv(T_seq)   # [B, T-2, H, W]
+        dT_dt     = self._temporal_deriv(T_seq, times)  # [B, T-2, H, W]
         T_intr    = T_seq[:, 1:-1]                # [B, T-2, H, W]  interior frames
 
         # Laplacian for each interior frame: reshape for batch conv

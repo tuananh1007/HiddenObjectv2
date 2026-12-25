@@ -23,10 +23,10 @@ _HERE  = os.path.dirname(os.path.abspath(__file__))
 _ROOT  = os.path.dirname(_HERE)
 sys.path.insert(0, _ROOT)
 
-from models.builder import HiddenObjectsTask2
 from dataloader.thermal_sequence_dataset import (
     ThermalSequenceDataset, ThermalSequenceValPre,
 )
+from tools.inspect_checkpoint import load_model_for_eval
 
 plt.rcParams.update({
     'font.family': 'DejaVu Sans',
@@ -39,7 +39,7 @@ STD  = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 MASK_CMAP = ListedColormap(['#000000', '#FF4444'])
 
 
-def make_dataset(data_dir, num_frames=4):
+def make_dataset(data_dir, num_frames=4, frame_interval=0.1):
     setting = {
         'rgb_root':       os.path.join(data_dir, 'RGB'),
         'rgb_format':     '.png',
@@ -55,26 +55,15 @@ def make_dataset(data_dir, num_frames=4):
     }
     pre = ThermalSequenceValPre(mean=MEAN.tolist(), std=STD.tolist())
     return ThermalSequenceDataset(setting=setting, split_name='val',
-                                  preprocess=pre, num_frames=num_frames)
+                                  preprocess=pre, num_frames=num_frames,
+                                  frame_interval=frame_interval)
 
 
 def build_model(ckpt_path, backbone='vmamba_tiny', num_frames=4,
                 img_h=373, img_w=548, num_classes=2, device='cuda'):
-    from types import SimpleNamespace
-    cfg = SimpleNamespace(
-        backbone='v1_tiny' if backbone == 'vmamba_tiny' else 'stub',
-        image_height=img_h, image_width=img_w,
-        num_temporal_frames=num_frames,
-        physics_hidden_dim=64, physics_out_dim=64,
-        decoder_dim=128, pcaf_num_heads=4,
-        num_classes=num_classes,
-    )
-    model = HiddenObjectsTask2(cfg=cfg, criterion=None)
-    ckpt = torch.load(ckpt_path, map_location='cpu')
-    state = ckpt if not isinstance(ckpt, dict) else ckpt.get('model_state', ckpt.get('model', ckpt.get('state_dict', ckpt)))
-    missing, unexpected = model.load_state_dict(state, strict=False)
-    print(f'  Loaded checkpoint: {len(missing)} missing, {len(unexpected)} unexpected keys')
-    model = model.to(device).eval()
+    model, _ = load_model_for_eval(
+        ckpt_path, device, passes_times=True, num_classes=num_classes, backbone_type=backbone,
+        num_frames=num_frames, img_size=(img_h, img_w))
     return model
 
 
@@ -99,8 +88,9 @@ def evaluate_all(model, dataset, device='cuda'):
 
         rgb_t = sample['data'].unsqueeze(0).to(device)
         therm_t = sample['thermal_seq'].unsqueeze(0).to(device)
+        times_t = sample['times'].unsqueeze(0).to(device)
 
-        seg_out = model(rgb_t, therm_t)
+        seg_out = model(rgb_t, therm_t, times=times_t)
         pred = torch.argmax(seg_out, dim=1).squeeze(0).cpu().numpy().astype(np.uint8)
         gt = sample['label'].numpy().astype(np.uint8)
 
@@ -306,7 +296,8 @@ def main():
     print(f'Data dir: {data_dir}')
 
     model = build_model(ckpt_path, num_frames=cfg['num_frames'], device=args.device)
-    ds = make_dataset(data_dir, num_frames=cfg['num_frames'])
+    ds = make_dataset(data_dir, num_frames=cfg['num_frames'],
+                      frame_interval=model.model_config['thermal_dt'])
 
     print(f'Evaluating {len(ds)} samples...')
     results = evaluate_all(model, ds, args.device)

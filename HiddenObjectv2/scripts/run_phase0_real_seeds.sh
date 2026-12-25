@@ -84,14 +84,14 @@ wait_bg
 echo ""
 echo "========================================================"
 echo "Reference runs complete.  $(date)"
-echo "Best mIoU per seed:"
+echo "mIoU per seed:"
 for SEED in 42 43 44; do
     LOG="logs/hiddenfruit_real_seed${SEED}/train.log"
-    BEST=$(grep "New best mIoU" "$LOG" 2>/dev/null | tail -1 | grep -oP 'mIoU=\K[0-9.]+' || echo "?")
+    read -r SCORE KIND <<< "$(read_score "$LOG")"
     NOTE=""
     if ! grep -q "Training complete" "$LOG" 2>/dev/null; then
         NOTE="  (kept as found: train.log does not show a completed run)"
     fi
-    echo "  seed $SEED: mIoU=$BEST$NOTE"
+    echo "  seed $SEED: mIoU=$SCORE$(score_label "$KIND")$NOTE"
 done
 echo "========================================================"

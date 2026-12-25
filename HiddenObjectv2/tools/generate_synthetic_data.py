@@ -6,13 +6,15 @@ Generates physically-realistic thermal sequences using the governing heat equati
     ∂T/∂t = alpha(x,y) ∇²T(x,y,t) − k(x,y) (T(x,y,t) − T_amb)
 
 Each scene contains 1–3 synthetic "fruit" objects (ellipses) embedded in a
-background (foliage-like).  The material parameters differ by ~2 orders of
-magnitude between fruit and background:
+background (foliage-like).  The objects lie in the same plane as the background:
+there is no occluding layer in front of them, and --occlude-rgb only leaves them
+unpainted in the RGB image.  The material parameters differ between fruit and
+background by about 25 times in alpha and 8 times in k:
 
     Fruit:       alpha ≈ 0.3 mm²/s,  k ≈ 0.5  (high water, slow cooling)
     Background:  alpha ≈ 8.0 mm²/s,  k ≈ 4.0  (dry foliage, fast cooling)
 
-Two acquisition modes:
+Three acquisition modes:
 
     heat_pulse  Active heat-gun pulse applied before recording.  The pulse
                 heats the entire surface; fruit retains heat much longer due
@@ -49,9 +51,16 @@ Output directory structure (matches HiddenFruits dataset format):
     ├── Thermal/      <name>.npy         float32 [T, H, W] in °C
     ├── Label/        <name>.png         uint8  {0=bg, 1=fruit}
     ├── Counts/       <name>.txt         integer fruit count
-    ├── mode.txt                         'heat_pulse' or 'passive'
+    ├── Times/        <name>.npy         float32 [T], seconds from the first frame
+    ├── Truth/        <name>.npz         the simulated physics: alpha [H, W],
+    │                                    k [H, W] and the scalar T_amb (°C)
+    ├── mode.txt                         'heat_pulse', 'passive' or 'low_contrast'
     ├── train.txt
+    ├── val.txt                          only with --n-val N (N > 0)
     └── test.txt
+
+Train, validation and test samples come from three separate random streams, so
+--n-val does not change the train and test samples that --seed gives.
 
 Usage:
     python tools/generate_synthetic_data.py \
@@ -73,6 +82,11 @@ Usage:
     python tools/generate_synthetic_data.py \
         --out-dir datasets/HiddenFruits_HeatPulse_Occ \
         --mode heat_pulse --occlude-rgb --n-train 200 --n-test 50
+
+    # With a validation split, on which the trainer selects its checkpoint:
+    python tools/generate_synthetic_data.py \
+        --out-dir datasets/HiddenFruits_HeatPulse \
+        --mode heat_pulse --n-train 200 --n-val 50 --n-test 50
 
     # Minimal smoke-test dataset (fast):
     python tools/generate_synthetic_data.py --smoke-test
@@ -206,6 +220,15 @@ SPECIES_PRESETS = {
 }
 
 
+def frame_interval(mode: str, dt: float = 0.1) -> float:
+    """Seconds between output frames in the given mode.
+
+    low_contrast uses a fixed 0.5 s, so that its small material differences have
+    time to show; the other modes use dt.
+    """
+    return 0.5 if mode == 'low_contrast' else dt
+
+
 def generate_scene(
     H: int = 240,
     W: int = 320,
@@ -328,13 +351,13 @@ def generate_scene(
         # so subtle material differences have time to manifest.
         # More sub-steps for CFL stability at the larger dt.
         # Higher sensor noise to challenge per-pixel thresholding.
-        sim_dt = 0.5
         sim_substeps = 25
         sim_noise = 0.10
     else:
-        sim_dt = dt
         sim_substeps = 5
         sim_noise = 0.05
+
+    sim_dt = frame_interval(mode, dt)
 
     thermal = simulate_thermal_sequence(
         alpha_map, k_map, T_init, T_amb,
@@ -403,6 +426,25 @@ def _make_rgb(H, W, label, fruit_masks, rng, occlude_rgb=False, species='apple')
 # Dataset writing
 # ---------------------------------------------------------------------------
 
+SPLITS = ('train', 'val', 'test')
+
+
+def _split_rng(split: str, seed: int) -> np.random.Generator:
+    """Random stream of one split.
+
+    The train and test seeds are fixed: published datasets depend on them.  The
+    validation stream is seeded with a pair of integers, which no single-integer
+    seed reproduces, so it cannot repeat the train or test stream of another --seed.
+    """
+    if split == 'train':
+        return np.random.default_rng(seed)
+    if split == 'test':
+        return np.random.default_rng(seed + 9999)
+    if split == 'val':
+        return np.random.default_rng([seed, 1])
+    raise ValueError(f'split must be one of {SPLITS}, got {split!r}')
+
+
 def write_dataset(
     out_dir: str,
     split: str,
@@ -421,7 +463,10 @@ def write_dataset(
     therm_dir = os.path.join(out_dir, 'Thermal')
     label_dir = os.path.join(out_dir, 'Label')
     count_dir = os.path.join(out_dir, 'Counts')
-    for d in [rgb_dir, therm_dir, label_dir, count_dir]:
+    times_dir = os.path.join(out_dir, 'Times')
+    truth_dir = os.path.join(out_dir, 'Truth')
+    rng = _split_rng(split, seed)
+    for d in [rgb_dir, therm_dir, label_dir, count_dir, times_dir, truth_dir]:
         os.makedirs(d, exist_ok=True)
 
     # Write dataset metadata once (at dataset root level, only for 'train' split).
@@ -431,12 +476,13 @@ def write_dataset(
         with open(os.path.join(out_dir, 'species.txt'), 'w') as f:
             f.write(species + '\n')
 
-    rng = np.random.default_rng(seed if split == 'train' else seed + 9999)
+    # Frame times are the same for every sample of a mode.
+    times = (np.arange(n_frames) * frame_interval(mode)).astype(np.float32)
     names = []
 
     for i in range(n_samples):
         name = f'{split}_{i:04d}'
-        rgb, thermal, label, _, _, count, _ = generate_scene(
+        rgb, thermal, label, alpha_gt, k_gt, count, T_amb = generate_scene(
             H=H, W=W, n_frames=n_frames, rng=rng, mode=mode,
             occlude_rgb=occlude_rgb, species=species,
         )
@@ -454,14 +500,18 @@ def write_dataset(
         with open(os.path.join(count_dir, f'{name}.txt'), 'w') as f:
             f.write(str(count))
 
+        # Save frame times and the ground-truth physics
+        np.save(os.path.join(times_dir, f'{name}.npy'), times)
+        np.savez_compressed(os.path.join(truth_dir, f'{name}.npz'),
+                            alpha=alpha_gt, k=k_gt, T_amb=np.float32(T_amb))
+
         names.append(name)
 
         if verbose and (i + 1) % 20 == 0:
             print(f'  [{split}] {i+1}/{n_samples}')
 
     # Write split file
-    split_file = 'train.txt' if split == 'train' else 'test.txt'
-    with open(os.path.join(out_dir, split_file), 'w') as f:
+    with open(os.path.join(out_dir, f'{split}.txt'), 'w') as f:
         f.write('\n'.join(names) + '\n')
 
     print(f'[{split}] {n_samples} samples saved to {out_dir}/')
@@ -480,6 +530,10 @@ def main():
                         default='datasets/HiddenFruits',
                         help='Output root directory')
     parser.add_argument('--n-train', type=int, default=100)
+    parser.add_argument('--n-val',   type=int, default=0,
+                        help='Number of validation samples, listed in val.txt '
+                             '(default 0: no validation split). The train and test '
+                             'samples do not depend on this number.')
     parser.add_argument('--n-test',  type=int, default=30)
     parser.add_argument('--height',  type=int, default=240)
     parser.add_argument('--width',   type=int, default=320)
@@ -521,18 +575,31 @@ def main():
         args.frames  = 4
         print('[smoke-test] Generating tiny dataset ...')
 
+    if args.n_val < 0:
+        parser.error(f'--n-val must not be negative, got {args.n_val}')
+    old_val = os.path.join(args.out_dir, 'val.txt')
+    if args.n_val == 0 and os.path.exists(old_val):
+        parser.error(f'{old_val} exists from an earlier run, and the trainer would '
+                     'select its checkpoint on those old samples. Pass --n-val to '
+                     'regenerate them, or delete val.txt.')
+
     print(f'Output dir  : {args.out_dir}')
     print(f'Species     : {args.species}')
     print(f'Mode        : {args.mode}')
     print(f'Occlude RGB : {args.occlude_rgb}')
     print(f'Resolution  : {args.height} x {args.width}')
     print(f'Frames      : {args.frames}')
-    print(f'Train/Test  : {args.n_train} / {args.n_test}')
+    print(f'Interval    : {frame_interval(args.mode)} s between frames')
+    print(f'Train/Val/Test : {args.n_train} / {args.n_val} / {args.n_test}')
     print()
 
     write_dataset(args.out_dir, 'train', args.n_train,
                   args.height, args.width, args.frames, args.seed,
                   mode=args.mode, occlude_rgb=args.occlude_rgb, species=args.species)
+    if args.n_val > 0:
+        write_dataset(args.out_dir, 'val', args.n_val,
+                      args.height, args.width, args.frames, args.seed,
+                      mode=args.mode, occlude_rgb=args.occlude_rgb, species=args.species)
     write_dataset(args.out_dir, 'test',  args.n_test,
                   args.height, args.width, args.frames, args.seed,
                   mode=args.mode, occlude_rgb=args.occlude_rgb, species=args.species)

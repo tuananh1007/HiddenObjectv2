@@ -7,6 +7,10 @@ Produces:
 
 Each figure shows a grid: RGB | Thermal (t=0) | Thermal decay (t3−t0) | GT mask | Predicted mask | Overlay
 
+The model runs with its count-guided gate, as it was trained. Earlier versions of this
+tool used a private copy of the model without the gate, so for a checkpoint whose gate
+scalar is not zero (see tools/inspect_checkpoint.py) the masks differ slightly from theirs.
+
 Usage (from Code/HiddenObjectv2/):
   conda run -n hiddenfruit python tools/generate_sample_viz.py
 """
@@ -21,8 +25,6 @@ from matplotlib.colors import ListedColormap
 from PIL import Image
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -31,12 +33,10 @@ _HERE  = os.path.dirname(os.path.abspath(__file__))
 _ROOT  = os.path.dirname(_HERE)
 sys.path.insert(0, _ROOT)
 
-from models.encoders.physics_encoder import PhysicsEncoder
-from models.fusion.pcaf              import MultiScalePCAF
-from models.decoders.physics_decoder import PhysicsDecoder
 from dataloader.thermal_sequence_dataset import (
     ThermalSequenceDataset, ThermalSequenceValPre,
 )
+from tools.inspect_checkpoint import load_model_for_eval
 
 FIG_DIR = os.path.join(_ROOT, 'report_combined', 'figures')
 os.makedirs(FIG_DIR, exist_ok=True)
@@ -58,58 +58,6 @@ plt.rcParams.update({
 MASK_CMAP = ListedColormap(['#000000', '#FF4444'])   # black bg, red fruit
 
 # ---------------------------------------------------------------------------
-# Model
-# ---------------------------------------------------------------------------
-
-class StubBackbone(nn.Module):
-    CHANNELS = (64, 128, 256, 512)
-    def __init__(self):
-        super().__init__()
-        in_ch, stages = 6, []
-        for out_ch in self.CHANNELS:
-            stages.append(nn.Sequential(
-                nn.Conv2d(in_ch, out_ch, 3, stride=2, padding=1),
-                nn.BatchNorm2d(out_ch), nn.SiLU(inplace=True),
-            ))
-            in_ch = out_ch
-        self.stages = nn.ModuleList(stages)
-
-    def forward(self, rgb, modal_x):
-        if modal_x.shape[1] == 1:
-            modal_x = modal_x.expand(-1, 3, -1, -1)
-        x = torch.cat([rgb, modal_x], dim=1)
-        feats = []
-        for s in self.stages:
-            x = s(x); feats.append(x)
-        return feats
-
-
-class FullModel(nn.Module):
-    def __init__(self, img_size, num_frames=4):
-        super().__init__()
-        self.physics_encoder = PhysicsEncoder(
-            hidden_dim=64, out_dim=64, num_temporal_frames=num_frames)
-        self.backbone = StubBackbone()
-        vis_ch = list(StubBackbone.CHANNELS)
-        self.pcaf = MultiScalePCAF(
-            physics_dim=64, vision_dims=list(reversed(vis_ch)),
-            fused_dims=[128] * 4, num_heads=4,
-        )
-        self.decoder = PhysicsDecoder(
-            in_channels_list=[128] * 4, phy_dim=64,
-            num_classes=2, decoder_dim=128, img_size=img_size,
-        )
-
-    def forward(self, rgb, therm):
-        _, _, f_phy = self.physics_encoder(therm, rgb)
-        t_frame = therm.mean(1, keepdim=True).expand(-1, 3, -1, -1)
-        vis = self.backbone(rgb, t_frame)
-        fused = self.pcaf(f_phy, list(reversed(vis)))
-        seg_out, _, _, _ = self.decoder(fused, f_phy)
-        return seg_out
-
-
-# ---------------------------------------------------------------------------
 # Data loading helpers
 # ---------------------------------------------------------------------------
 
@@ -117,8 +65,10 @@ MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 STD  = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
 
-def make_dataset(data_dir, num_frames=4):
-    """Build ThermalSequenceDataset (val split) for a given directory."""
+def make_dataset(data_dir, num_frames=4, frame_interval=0.1):
+    """Build ThermalSequenceDataset (val split) for a given directory.
+
+    frame_interval: seconds between frames, for samples without a Times/ file."""
     setting = {
         'rgb_root':       os.path.join(data_dir, 'RGB'),
         'rgb_format':     '.png',
@@ -134,7 +84,8 @@ def make_dataset(data_dir, num_frames=4):
     }
     pre = ThermalSequenceValPre(mean=MEAN.tolist(), std=STD.tolist())
     return ThermalSequenceDataset(setting=setting, split_name='val',
-                                  preprocess=pre, num_frames=num_frames)
+                                  preprocess=pre, num_frames=num_frames,
+                                  frame_interval=frame_interval)
 
 
 def load_by_name(dataset, name):
@@ -157,6 +108,7 @@ def load_by_name(dataset, name):
         lbl=lbl_raw,
         rgb_t=sample['data'].unsqueeze(0),
         therm_t=sample['thermal_seq'].unsqueeze(0),
+        times_t=sample['times'].unsqueeze(0),
     )
 
 
@@ -164,7 +116,8 @@ def load_by_name(dataset, name):
 def predict(model, sample, device):
     rgb_t   = sample['rgb_t'].to(device)
     therm_t = sample['therm_t'].to(device)
-    logits  = model(rgb_t, therm_t)                # 1×2×H×W
+    times_t = sample['times_t'].to(device)
+    logits  = model(rgb_t, therm_t, times=times_t)  # 1×2×H×W
     pred    = torch.argmax(logits, dim=1).squeeze(0).cpu().numpy().astype(np.uint8)
     prob    = torch.softmax(logits, dim=1)[0, 1].cpu().numpy()   # H×W fruit prob
     return pred, prob
@@ -274,15 +227,13 @@ def main():
     SYN_IMG_H, SYN_IMG_W = 120, 160
 
     print('\n--- Loading synthetic model ---')
-    syn_model = FullModel(img_size=(SYN_IMG_H, SYN_IMG_W), num_frames=4).to(device)
-    ckpt = torch.load(SYN_CKPT, map_location=device)
-    key  = 'model_state' if 'model_state' in ckpt else 'state_dict'
-    syn_model.load_state_dict(ckpt[key], strict=False)
-    syn_model.eval()
+    syn_model, syn_cfg = load_model_for_eval(
+        SYN_CKPT, device, passes_times=True, num_classes=2, backbone_type='stub',
+        num_frames=4, img_size=(SYN_IMG_H, SYN_IMG_W))
     print('Synthetic model loaded.')
 
     # Pick 4 synthetic test samples: dense, mid, sparse, multi-cluster
-    syn_ds    = make_dataset(SYN_DIR, num_frames=4)
+    syn_ds    = make_dataset(SYN_DIR, num_frames=4, frame_interval=syn_cfg['thermal_dt'])
     syn_names = ['test_0005', 'test_0026', 'test_0008', 'test_0038']
 
     syn_data = []
@@ -307,15 +258,13 @@ def main():
     REAL_IMG_H, REAL_IMG_W = 373, 548
 
     print('\n--- Loading real-data model (v5 CNN Stub) ---')
-    real_model = FullModel(img_size=(REAL_IMG_H, REAL_IMG_W), num_frames=4).to(device)
-    ckpt = torch.load(REAL_CKPT, map_location=device)
-    key  = 'model_state' if 'model_state' in ckpt else 'state_dict'
-    real_model.load_state_dict(ckpt[key], strict=False)
-    real_model.eval()
+    real_model, real_cfg = load_model_for_eval(
+        REAL_CKPT, device, passes_times=True, num_classes=2, backbone_type='stub',
+        num_frames=4, img_size=(REAL_IMG_H, REAL_IMG_W))
     print('Real model loaded.')
 
     # Pick 4 KFuji test samples with varied fruit density
-    real_ds    = make_dataset(REAL_DIR, num_frames=4)
+    real_ds    = make_dataset(REAL_DIR, num_frames=4, frame_interval=real_cfg['thermal_dt'])
     real_names = [
         'BD11_sup_201710_046_04',   # ~56% fruit — dense scene
         'BD04_inf_201724_055_04',   # ~39% fruit — mid density

@@ -27,9 +27,13 @@ Reference:
   Figure 8: Physics-guided HiddenObjects Architecture
 """
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from losses.physics_loss import prepare_times
 
 
 # ---------------------------------------------------------------------------
@@ -94,12 +98,12 @@ class _TemporalProjPerFrame(nn.Module):
 
 
 class Conv3dBlock(nn.Module):
-    """Per-frame spatial 2D conv block for spatiotemporal feature extraction.
+    """Conv2d(3×3) + BatchNorm + SiLU applied to every frame separately.
 
-    Replaces the original Conv3d(t×3×3) with a Conv2d(3×3) applied per frame.
-    This is memory-equivalent to the 3D version and produces the same spatial
-    feature maps; temporal information is preserved across the T dimension and
-    exploited by downstream temporal pooling, temporal_proj, and PCAF modules.
+    Despite its name this is not a 3D convolution: it never mixes frames, and it
+    computes different features from the Conv3d(t×3×3) it replaced. A stack of
+    these blocks followed by a mean over time gives an output that does not
+    depend on the order of the frames. Use Conv3dBlockFactored to mix frames.
 
     Motivation: PyTorch 2.1.0 / cuDNN 8.9.02 has a tile-boundary out-of-bounds
     bug in its 3D implicit-GEMM kernel for spatial dims that are not multiples
@@ -110,8 +114,8 @@ class Conv3dBlock(nn.Module):
     BatchNorm2d applied to [B*T, out_ch, H, W] is statistically identical to
     BatchNorm3d applied to [B, out_ch, T, H, W] (same axes being normalised).
 
-    Note: the 't_kernel' parameter is accepted but ignored (kept for API
-    compatibility with Conv3dBlockFactored and existing call sites).
+    Note: the 't_kernel' parameter (temporal kernel size) is accepted but
+    ignored; it is kept so that Conv3dBlockFactored can be used interchangeably.
     """
 
     def __init__(self, in_ch, out_ch, t_kernel=3, stride=1, padding=None):
@@ -144,7 +148,8 @@ class Conv3dBlockFactored(nn.Module):
     interactions as full 3D conv; empirically matches or slightly exceeds
     standard Conv3d on video understanding tasks (Tran et al. 2018).
 
-    Usage: set use_factored_conv3d=True in PhysicsEncoder for v5+ models.
+    Usage: PhysicsEncoder(thermal_encoder='factored3d'), or the older alias
+    use_factored_conv3d=True.
     NOTE: Weights are not compatible with Conv3dBlock — requires retraining.
     """
 
@@ -192,8 +197,177 @@ class Conv2dBlock(nn.Module):
 
 
 # ---------------------------------------------------------------------------
+# Thermographic features (no learned parameters)
+# ---------------------------------------------------------------------------
+
+def _percentile(x: torch.Tensor, q: float) -> torch.Tensor:
+    """Nearest-rank percentile (q in [0, 1]) of each row of x [B, N] → [B].
+
+    kthvalue is used because torch.quantile limits the size of its input.
+    """
+    n = x.shape[1]
+    return x.kthvalue(1 + int(round(q * (n - 1))), dim=1).values
+
+
+class ThermographicFeatures(nn.Module):
+    """
+    Per-pixel thermographic features of a sequence with known frame times.
+
+    Input:  thermal_seq [B, T, H, W] in degrees, times [B, T] in seconds.
+    Output: [B, 5, H, W], channels in this order:
+
+      0 contrast   asinh of: time-mean frame minus its spatial median, over S
+      1 slope      asinh of: least-squares line over time, as the temperature
+                   change over half the clip, over S  (negative = cooling)
+      2 curvature  asinh of: quadratic coefficient of the least-squares parabola,
+                   with time mapped to [-1, 1] over the clip, over S
+      3 decay      rate r in 1/s at which the pixel approaches ambient (below),
+                   compressed to [-1, 1]
+      4 laplacian  asinh of: 5-point Laplacian of the mean frame with replicated
+                   edges (per pixel²), over S
+
+    Scaling. S is one robust scale per sequence: half the distance between the
+    1st and 99th percentile of all its values (all pixels and frames), but at
+    least MIN_SCALE. It brings the bulk of the values to order one both for a
+    20-degree heat pulse and for a 0.3-degree passive scene; the absolute
+    contrast is given up on purpose. A warm object that covers less than about 1%
+    of the image lies outside the percentiles and does not enter S, so its scaled
+    values can reach hundreds. Channels 0, 1, 2 and 4 are therefore passed through
+    asinh: the identity near zero (0.88 at 1), logarithmic for large values (6.0 at
+    200, i.e. 20 degrees over the smallest S; the Laplacian at the corner of such an
+    object is twice that and gives 6.7).
+
+    Decay rate. With e = T - ambient, Newton cooling gives log|e| a straight line
+    in time with slope -k. r is minus the slope of a weighted least-squares line
+    through y = log(max(|e|, MIN_EXCESS) / MIN_EXCESS), with weights w = e²
+    (the inverse variance of log|e| under constant temperature noise):
+
+        r = - sum w (t - t_w)(y - y_w) / (sum w (t - t_w)² + reg),
+        reg = DECAY_REG * MIN_EXCESS² * sum (t - mean t)²,
+
+    t_w and y_w being weighted means. A pixel colder than ambient that warms
+    towards it has the same positive r. While |e| > MIN_EXCESS in every frame the
+    regulariser lowers r by at most 0.1%; where it never exceeds MIN_EXCESS, y and r
+    are zero. A frame at the floor next to one above it gets a weight of up to
+    MIN_EXCESS² (rising linearly until the neighbour is at 2 * MIN_EXCESS). It shows
+    by when the excess was gone; with e² alone a pixel that cools within one frame
+    interval would have a single weighted frame and r = 0, like a pixel at ambient.
+
+    Limits. Once the excess has fallen below the floor r underestimates k, and a
+    rate much above 1 / (frame spacing) cannot be resolved. With roughly even spacing r
+    then saturates near log(first excess / MIN_EXCESS) / (first frame interval). For a
+    pixel 20 degrees above ambient in an evenly spaced clip of 8 frames over 31 s that
+    is 0.8/s: every k above about 0.8/s looks alike. With a first interval much shorter
+    than the clip the regulariser, which grows with the length of the clip, lowers this
+    limit, and r is not monotone in k once the excess is below the floor. Frames at
+    31 s * [0, .03, .1, .2, .35, .5, .8, 1] and 20 degrees give at most 1.93/s where the
+    formula says 3.97/s, and r falls from 1.87 at k = 2.4/s to 1.61 near k = 3.25/s
+    before it rises again.
+    The channel is exactly zero for a pixel within MIN_EXCESS (0.5 degrees) of ambient
+    in every frame, so scenes with less contrast leave it at zero everywhere.
+    An error of the ambient estimate changes r where the excess is of similar size.
+    With heat conduction r is an effective rate of the pixel, not Newton's k.
+
+    Slope and curvature are relative to the length of the clip, so the decay
+    channel is the one that carries the physical time scale. Useful rates run from
+    below 0.001/s (whole fruit) to several per second (simulated leaves), hence a
+    fixed asinh compression: r is clipped to ±MAX_RATE and mapped to
+    asinh(r / RATE_KNEE) / asinh(MAX_RATE / RATE_KNEE), linear below RATE_KNEE and
+    logarithmic above (0.001/s gives 0.013, 0.01/s 0.12, 0.1/s 0.39, 1/s 0.70).
+
+    Ambient is estimated as the 10th percentile of the last frame, as the data
+    loader does.
+
+    With one frame, channels 1 to 3 are zero; with two, channel 2 is zero.
+    """
+
+    NUM_CHANNELS = 5
+    MIN_SCALE  = 0.1     # degrees; about twice the noise of an uncooled camera
+    MIN_EXCESS = 0.5     # degrees; floor of |T - ambient| in the decay rate
+    DECAY_REG  = 0.001   # regulariser of the decay rate, relative to a flat signal at the floor
+    MAX_RATE   = 10.0    # 1/s
+    RATE_KNEE  = 0.01    # 1/s
+
+    def forward(self, thermal_seq: torch.Tensor, times: torch.Tensor) -> torch.Tensor:
+        # Small differences of large temperatures: half precision is not enough,
+        # so leave autocast.
+        with torch.autocast(device_type=thermal_seq.device.type, enabled=False):
+            return self._features(thermal_seq.float(), times.float())
+
+    def _features(self, seq: torch.Tensor, times: torch.Tensor) -> torch.Tensor:
+        B, T, H, W = seq.shape
+        mean = seq.mean(dim=1)                                      # [B, H, W]
+
+        flat  = seq.reshape(B, -1)
+        scale = 0.5 * (_percentile(flat, 0.99) - _percentile(flat, 0.01))
+        scale = scale.clamp(min=self.MIN_SCALE).view(B, 1, 1)
+
+        median   = _percentile(mean.reshape(B, -1), 0.5).view(B, 1, 1)
+        contrast = (mean - median) / scale
+
+        padded = F.pad(mean.unsqueeze(1), (1, 1, 1, 1), mode='replicate').squeeze(1)
+        lap = (padded[:, :-2, 1:-1] + padded[:, 2:, 1:-1]
+               + padded[:, 1:-1, :-2] + padded[:, 1:-1, 2:] - 4.0 * mean) / scale
+
+        slope = curv = decay = torch.zeros_like(mean)
+        if T > 1:
+            half = 0.5 * (times[:, -1:] - times[:, :1])             # [B, 1] seconds
+            tau  = (times - times[:, :1]) / half - 1.0              # [-1, 1]
+            tc   = tau - tau.mean(dim=1, keepdim=True)
+            dev  = seq - mean.unsqueeze(1)
+
+            def fit(basis):   # least-squares coefficient on a zero-mean basis [B, T]
+                w = basis / (basis ** 2).sum(dim=1, keepdim=True)
+                return (w[:, :, None, None] * dev).sum(dim=1)
+
+            half_change = fit(tc)                                   # degrees per half clip
+            slope = half_change / scale
+            if T > 2:
+                # tau² with its mean and its projection on tc removed; the
+                # coefficient on this is that of the full parabola fit.
+                q = tau ** 2
+                q = q - q.mean(dim=1, keepdim=True)
+                q = q - tc * (q * tc).sum(dim=1, keepdim=True) / (tc ** 2).sum(dim=1, keepdim=True)
+                curv = fit(q) / scale
+
+            ambient = _percentile(seq[:, -1].reshape(B, -1), 0.10).view(B, 1, 1)
+            rate    = self._decay_rate(seq - ambient.unsqueeze(1), times)
+            rate    = rate.clamp(-self.MAX_RATE, self.MAX_RATE)
+            decay   = torch.asinh(rate / self.RATE_KNEE) \
+                / math.asinh(self.MAX_RATE / self.RATE_KNEE)
+
+        return torch.stack([torch.asinh(contrast), torch.asinh(slope), torch.asinh(curv),
+                            decay, torch.asinh(lap)], dim=1)
+
+    def _decay_rate(self, excess: torch.Tensor, times: torch.Tensor) -> torch.Tensor:
+        """Rate [B, H, W] in 1/s at which excess [B, T, H, W] decays (class docstring).
+        Needs at least two frames."""
+        floor = self.MIN_EXCESS
+        size  = excess.abs() / floor                                # 1 = at the floor
+        y     = torch.log(size.clamp(min=1.0))
+
+        # How far the neighbouring frames are above the floor, 0 to 1
+        above  = (size - 1.0).clamp(0.0, 1.0)
+        ends   = torch.zeros_like(above[:, :1])
+        beside = torch.maximum(torch.cat([ends, above[:, :-1]], dim=1),
+                               torch.cat([above[:, 1:], ends], dim=1))
+        w = torch.maximum(size ** 2, beside)                        # units of floor²
+
+        t   = (times - times.mean(dim=1, keepdim=True))[:, :, None, None]
+        reg = self.DECAY_REG * (t ** 2).sum(dim=1)
+        # The bound only avoids 0/0 where every excess is zero; y is zero there too
+        total = w.sum(dim=1, keepdim=True).clamp(min=1e-12)
+        dt = t - (w * t).sum(dim=1, keepdim=True) / total
+        dy = y - (w * y).sum(dim=1, keepdim=True) / total
+        return -(w * dt * dy).sum(dim=1) / ((w * dt ** 2).sum(dim=1) + reg)
+
+
+# ---------------------------------------------------------------------------
 # PhysicsEncoder
 # ---------------------------------------------------------------------------
+
+THERMAL_ENCODERS = ('per_frame', 'factored3d', 'features')
+
 
 class PhysicsEncoder(nn.Module):
     """
@@ -201,8 +375,20 @@ class PhysicsEncoder(nn.Module):
     per-pixel thermophysical maps f_phy(x, y, alpha, k).
 
     Architecture:
-        1. 3D spatiotemporal backbone: extracts temporal thermal dynamics
-           from the LWIR sequence [B, T, H, W].
+        1. Thermal branch on the LWIR sequence [B, T, H, W], one of
+           (thermal_encoder):
+             per_frame   (default) every frame goes through the same 2D
+                         convolutions, then the frames are averaged. The output
+                         does not depend on the order of the frames or on their
+                         times: only on the set of frames.
+             factored3d  (2+1)D convolutions that mix neighbouring frames, then
+                         the average. Sensitive to frame order; frame times are
+                         not used.
+             features    ThermographicFeatures (mean, slope, curvature, decay
+                         rate, Laplacian) computed with the frame times, then
+                         the 2D convolutions once. Sensitive to order and times.
+                         Provides no per-frame features, so it cannot be used
+                         with temporal PCAF.
         2. 2D RGB backbone: extracts spatial appearance cues [B, 3, H, W].
         3. Feature fusion: concatenate thermal + RGB representations.
         4. Dual regression heads:
@@ -216,6 +402,11 @@ class PhysicsEncoder(nn.Module):
         alpha: ~0.15 mm²/s (strawberry fruit) vs ~22 mm²/s (air)
         k:     ~0.5 W/(m·K) (fruit)           vs ~0.01 W/(m·K) (air)
         → Up to 3 orders of magnitude difference — highly discriminative.
+
+    num_temporal_frames is accepted for compatibility and not used: every mode
+    takes sequences of any length. use_factored_conv3d=True is an older alias for
+    thermal_encoder='factored3d'. thermal_dt is the frame interval in seconds
+    assumed by the features mode when forward() is not given times.
     """
 
     def __init__(
@@ -227,11 +418,24 @@ class PhysicsEncoder(nn.Module):
         num_temporal_frames: int = 8,    # expected sequence length T
         alpha_min: float = 1e-8,         # physical lower bound for alpha
         k_min: float = 1e-5,             # physical lower bound for k
-        use_factored_conv3d: bool = False,  # Conv3dBlock now uses safe 2D per-frame path
+        use_factored_conv3d: bool = False,  # alias for thermal_encoder='factored3d'
         ablate_alpha: bool = False,      # Ablation: replace learned alpha_map with constant alpha_min
         ablate_k: bool = False,          # Ablation: replace learned k_map with constant k_min
+        thermal_encoder: str = 'per_frame',  # 'per_frame' | 'factored3d' | 'features'
+        thermal_dt: float = 0.1,         # frame interval (s) when no times are given
     ):
         super().__init__()
+
+        if thermal_encoder not in THERMAL_ENCODERS:
+            raise ValueError(f'thermal_encoder must be one of {THERMAL_ENCODERS}, '
+                             f'got {thermal_encoder!r}')
+        if use_factored_conv3d:
+            if thermal_encoder == 'features':
+                raise ValueError("use_factored_conv3d=True means thermal_encoder='factored3d' "
+                                 "and contradicts thermal_encoder='features'")
+            thermal_encoder = 'factored3d'
+        self.thermal_encoder = thermal_encoder
+        self.thermal_dt = thermal_dt
 
         self.alpha_min = alpha_min
         self.k_min = k_min
@@ -240,11 +444,16 @@ class PhysicsEncoder(nn.Module):
         self.ablate_k = ablate_k
 
         # ------------------------------------------------------------------
-        # 3D backbone: temporal thermal dynamics
-        # Input:  [B, 1, T, H, W]
-        # Output: [B, hidden_dim*2, T, H, W]  (T shrinks slightly via pooling)
+        # Thermal trunk
+        # Input:  [B, 1, T, H, W], or [B, 5, 1, H, W] in features mode
+        # Output: [B, hidden_dim*2, T, H, W]  (T is preserved)
         # ------------------------------------------------------------------
-        _Conv3d = Conv3dBlockFactored if use_factored_conv3d else Conv3dBlock
+        _Conv3d = Conv3dBlockFactored if thermal_encoder == 'factored3d' else Conv3dBlock
+        if thermal_encoder == 'features':
+            if thermal_in_channels != 1:
+                raise ValueError("thermal_encoder='features' needs single-channel thermal frames")
+            self.thermal_features = ThermographicFeatures()
+            thermal_in_channels = ThermographicFeatures.NUM_CHANNELS
         self.thermal_3d = nn.Sequential(
             _Conv3d(thermal_in_channels, hidden_dim,     t_kernel=3),
             _Conv3d(hidden_dim,           hidden_dim,     t_kernel=3),
@@ -314,8 +523,12 @@ class PhysicsEncoder(nn.Module):
         # Implemented as _TemporalProjPerFrame (Conv2d per-frame) rather than
         # Conv3d(kernel=1) to avoid a cuDNN illegal memory access at
         # H=373 × W=548 with batch=1 (PyTorch 2.1.0 / cuDNN 8.9.02).
+        # The features mode has no per-frame features to project.
         # ------------------------------------------------------------------
-        self.temporal_proj = _TemporalProjPerFrame(hidden_dim * 2, out_dim)
+        self.temporal_proj = (
+            None if thermal_encoder == 'features'
+            else _TemporalProjPerFrame(hidden_dim * 2, out_dim)
+        )
 
         self._init_weights()
 
@@ -329,22 +542,26 @@ class PhysicsEncoder(nn.Module):
                 nn.init.ones_(m.weight)
                 nn.init.zeros_(m.bias)
 
-    def forward(self, thermal_seq: torch.Tensor, rgb: torch.Tensor):
+    def forward(self, thermal_seq: torch.Tensor, rgb: torch.Tensor,
+                times: torch.Tensor = None):
         """Standard forward (3-tuple return, backward-compatible).
 
         Args:
             thermal_seq: [B, T, H, W]
             rgb:         [B, 3, H, W]
+            times:       [B, T] or [T] frame times in seconds. Used by the
+                         features mode only (None: frames thermal_dt apart).
 
         Returns:
             alpha_map:   [B, 1, H, W]
             k_map:       [B, 1, H, W]
             f_phy:       [B, out_dim, H, W]
         """
-        alpha_map, k_map, f_phy, _ = self.forward_temporal(thermal_seq, rgb)
+        alpha_map, k_map, f_phy, _ = self._encode(thermal_seq, rgb, times)
         return alpha_map, k_map, f_phy
 
-    def forward_temporal(self, thermal_seq: torch.Tensor, rgb: torch.Tensor):
+    def forward_temporal(self, thermal_seq: torch.Tensor, rgb: torch.Tensor,
+                         times: torch.Tensor = None):
         """Extended forward that also returns per-frame temporal physics features.
 
         Returns the same 3 tensors as ``forward`` plus a 4th:
@@ -356,13 +573,33 @@ class PhysicsEncoder(nn.Module):
             f_phy_temporal: [B, out_dim, T', H, W] — per-frame physics features
                             T' == T since the Conv3dBlocks use temporal padding
                             that preserves the temporal dimension length.
-                            Used by TemporalPCAF to reason over thermal decay
-                            trajectories rather than a single aggregated map.
-        """
-        B = thermal_seq.shape[0]
+                            Used by TemporalPCAF to reason over the frames
+                            rather than a single aggregated map.
 
-        # ---- 3D thermal branch — keep full temporal tensor ------------
-        thermal_5d = thermal_seq.unsqueeze(1)                       # [B, 1, T, H, W]
+        Raises RuntimeError in features mode, which has no per-frame features.
+        """
+        if self.thermal_encoder == 'features':
+            raise RuntimeError(
+                "forward_temporal needs per-frame features, but thermal_encoder='features' "
+                "reduces the sequence to one feature stack. Use thermal_encoder='per_frame' or "
+                "'factored3d' with temporal PCAF."
+            )
+        return self._encode(thermal_seq, rgb, times)
+
+    def _encode(self, thermal_seq: torch.Tensor, rgb: torch.Tensor, times: torch.Tensor):
+        """Shared body of forward and forward_temporal. f_phy_temporal is None in
+        features mode."""
+        B, T = thermal_seq.shape[:2]
+
+        # ---- Thermal branch — keep full temporal tensor ---------------
+        if self.thermal_encoder == 'features':
+            if times is None:
+                times = torch.arange(T, device=thermal_seq.device,
+                                     dtype=torch.float32) * self.thermal_dt
+            times = prepare_times(times, B, T, thermal_seq.float())
+            thermal_5d = self.thermal_features(thermal_seq, times).unsqueeze(2)  # [B, 5, 1, H, W]
+        else:
+            thermal_5d = thermal_seq.unsqueeze(1)                   # [B, 1, T, H, W]
         feat_3d_full = self.thermal_3d(thermal_5d).contiguous()     # [B, C*2, T', H, W]
 
         # Mean-pool temporal dim → standard 2D pathway
@@ -398,11 +635,13 @@ class PhysicsEncoder(nn.Module):
             torch.cat([feat_fused, alpha_map, k_map], dim=1)
         )                                                           # [B, out_dim, H, W]
 
+        if self.temporal_proj is None:
+            return alpha_map, k_map, f_phy, None
+
         # ---- Per-frame temporal physics features ----------------------
         # Project each temporal frame independently (1×1×1 conv — no mixing).
         # Resulting f_phy_temporal[b, :, t, h, w] encodes the thermophysical
-        # signature at spatial location (h, w) at time step t, preserving
-        # the full decay trajectory for downstream temporal attention.
+        # signature at spatial location (h, w) at time step t.
         f_phy_temporal = self.temporal_proj(feat_3d_full)           # [B, out_dim, T', H, W]
 
         # Align spatial resolution to rgb if 3D convs changed it

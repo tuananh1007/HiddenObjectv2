@@ -5,25 +5,38 @@ Motivation:
   The PDE residual loss requires only a thermal sequence and ambient temperature
   estimate — no segmentation labels.  Any large corpus of thermal or near-IR
   video can therefore serve as free supervision for learning material
-  diffusivity (alpha) and conductivity (k) maps.
+  diffusivity (alpha) and cooling (k) maps.
+
+  The sequence must show temperatures that change over time. A still image repeated
+  T times has a time derivative of zero, so the loss is lowest at alpha = k = 0 and
+  the encoder is taught to output zero. The still-image formats (llvip, flir,
+  ir_images, and any --extra-dirs folder without a Thermal/ subfolder) therefore
+  need --allow-static-images.
 
   This script accepts any dataset directory that contains:
       <data-dir>/RGB/     *.png  (or *.jpg) — visible-spectrum frames
       <data-dir>/Thermal/ *.npy  — float32 [T, H, W] temperature sequences
+      <data-dir>/Times/   *.npy  — optional, float32 [T] seconds from the first
+                                   frame; without it frames are --thermal-dt apart
 
   It does NOT require Label/ or Counts/ subdirectories.
 
 Dataset sources supported:
-  • KFuji training split (--use-kfuji-train) — repurposes the 619 labelled
+  • KFuji training split (--split train) — repurposes the 619 labelled
     KFuji images as unlabeled pretraining data (labels are never loaded).
   • Any custom thermal dataset following the RGB + Thermal directory layout.
-  • Multiple directories at once (--extra-dirs).
+  • Multiple directories at once (--extra-dirs). --split applies to these too:
+    with --split train only the samples in each folder's own train.txt are used.
 
 Output:
   Saves a physics encoder checkpoint to --out-ckpt (default:
   logs/physics_pretrain_<timestamp>/physics_encoder.pth).
   This checkpoint can be loaded into train_synthetic.py via --stage2-only to
   skip Stage 1, or used to warm-start Stage 1 of a new run.
+  The weights fit one thermal branch only: pass the same --thermal-encoder here and
+  to train_synthetic.py. The checkpoint stores it under 'thermal_encoder'. The same holds
+  for --thermal-dt if the data has no Times/ folder. The command printed at the end
+  contains both where they differ from the defaults.
 
 Usage:
   # Pretrain on KFuji train split (619 real orchard images)
@@ -47,6 +60,7 @@ import sys
 import glob
 import time
 import argparse
+import inspect
 import logging
 
 from PIL import Image as _PIL_Image
@@ -62,8 +76,17 @@ _HERE  = os.path.dirname(os.path.abspath(__file__))
 _ROOT  = os.path.dirname(_HERE)
 sys.path.insert(0, _ROOT)
 
-from models.encoders.physics_encoder import PhysicsEncoder
+from models.encoders.physics_encoder import PhysicsEncoder, THERMAL_ENCODERS
 from losses.physics_loss             import PDEResidualLoss
+
+
+STILL_IMAGE_FORMATS = ('llvip', 'flir', 'ir_images')
+
+STILL_IMAGE_REASON = (
+    'These are still images: one frame is repeated for every time step, so dT/dt is '
+    'zero everywhere and the physics loss is lowest at alpha = k = 0. Pretraining on '
+    'them teaches the encoder to output zero, not material properties.'
+)
 
 
 # ---------------------------------------------------------------------------
@@ -78,9 +101,15 @@ class UnlabeledThermalDataset(Dataset):
         data_dir/
           RGB/        <name>.png  (or .jpg)
           Thermal/    <name>.npy  float32 [T, H, W]
+          Times/      <name>.npy  float32 [T], optional: seconds from the first frame
 
     If a split_file is provided (plain-text, one stem per line) only those
-    samples are loaded.  Otherwise all .npy files in Thermal/ are used.
+    samples are loaded, and the file must exist.  Otherwise all .npy files in
+    Thermal/ are used.
+
+    Each sample carries the times of its frames: from Times/ if present, otherwise
+    thermal_dt seconds apart.  The frames that are selected from a longer sequence
+    keep their own times.
 
     T_amb is estimated per-sample as the 5th-percentile temperature of the
     first thermal frame (cold background assumption), which is a reasonable
@@ -98,7 +127,10 @@ class UnlabeledThermalDataset(Dataset):
         crop_w: int = None,
         mean=(0.485, 0.456, 0.406),
         std =(0.229, 0.224, 0.225),
+        thermal_dt: float = 0.1,
     ):
+        self.thermal_dt  = thermal_dt
+        self.times_dir   = os.path.join(data_dir, 'Times')
         self.thermal_dir = os.path.join(data_dir, 'Thermal')
         self.rgb_dir     = os.path.join(data_dir, 'RGB')
         self.num_frames  = num_frames
@@ -108,7 +140,11 @@ class UnlabeledThermalDataset(Dataset):
         self.std  = np.array(std,  dtype=np.float32)
 
         # Build sample list
-        if split_file and os.path.exists(split_file):
+        if split_file:
+            if not os.path.exists(split_file):
+                raise FileNotFoundError(
+                    f'Split file not found: {split_file}. Use --split all to train on '
+                    'every sequence of the folder.')
             with open(split_file) as f:
                 names = [l.strip() for l in f if l.strip()]
         else:
@@ -127,6 +163,20 @@ class UnlabeledThermalDataset(Dataset):
     def __len__(self):
         return len(self.names)
 
+    def _load_times(self, name, n_frames):
+        """Times [n_frames] of the stored frames, in seconds."""
+        path = os.path.join(self.times_dir, name + '.npy')
+        if not os.path.exists(path):
+            return np.arange(n_frames, dtype=np.float32) * self.thermal_dt
+        times = np.load(path).astype(np.float32)
+        if times.shape != (n_frames,):
+            raise ValueError(f'{path} has shape {times.shape}, but the thermal sequence '
+                             f'has {n_frames} frames')
+        if not np.isfinite(times).all() or not (np.diff(times) > 0).all():
+            raise ValueError(f'{path}: times must be finite and strictly increasing, '
+                             f'got {times.tolist()}')
+        return times
+
     def _find_rgb(self, name):
         for ext in self.RGB_EXTS:
             p = os.path.join(self.rgb_dir, name + ext)
@@ -140,15 +190,21 @@ class UnlabeledThermalDataset(Dataset):
         # --- Thermal --------------------------------------------------------
         therm = np.load(os.path.join(self.thermal_dir, name + '.npy'))  # [T, H, W]
         T_all, H, W = therm.shape
+        times = self._load_times(name, T_all)
 
         # Select num_frames evenly-spaced frames
         if T_all >= self.num_frames:
             indices = np.linspace(0, T_all - 1, self.num_frames, dtype=int)
             therm   = therm[indices]
+            times   = times[indices]
         else:
-            # Repeat last frame to reach num_frames
-            pad = np.stack([therm[-1]] * (self.num_frames - T_all))
+            # Repeat last frame to reach num_frames, at the spacing of the last two
+            n_pad = self.num_frames - T_all
+            pad   = np.stack([therm[-1]] * n_pad)
             therm = np.concatenate([therm, pad], axis=0)
+            step  = times[-1] - times[-2] if T_all > 1 else self.thermal_dt
+            times = np.concatenate([times, times[-1] + step * np.arange(1, n_pad + 1)])
+        times = times.astype(np.float32)
 
         # Estimate ambient temperature from 5th percentile of first frame
         T_amb = float(np.percentile(therm[0], 5))
@@ -181,6 +237,7 @@ class UnlabeledThermalDataset(Dataset):
             'data':        rgb,
             'thermal_seq': therm,
             'T_amb':       torch.tensor(T_amb, dtype=torch.float32),
+            'times':       torch.from_numpy(times),   # [T] seconds
             'name':        name,
         }
 
@@ -203,6 +260,8 @@ class SingleFrameIRDataset(Dataset):
     approximate temperature range [T_min, T_max] °C (linear mapping) and
     repeat the frame num_frames times to match the PhysicsEncoder's expected
     [T, H, W] input.  T_amb is estimated from the 5th percentile as usual.
+    The repeated frame has no time derivative, so the physics loss is lowest at
+    alpha = k = 0 on this data (see STILL_IMAGE_REASON).
 
     A paired visible image directory can be supplied via rgb_dir for richer
     physics pretraining.  If absent, a grey placeholder is used.
@@ -221,7 +280,9 @@ class SingleFrameIRDataset(Dataset):
         t_max:      float = 55.0,   # pixel=255 → T_max °C
         mean=(0.485, 0.456, 0.406),
         std =(0.229, 0.224, 0.225),
+        thermal_dt: float = 0.1,
     ):
+        self.thermal_dt = thermal_dt
         self.ir_dir     = ir_dir
         self.rgb_dir    = rgb_dir
         self.num_frames = num_frames
@@ -258,42 +319,26 @@ class SingleFrameIRDataset(Dataset):
 
         T_amb = float(np.percentile(therm_frame, 5))
 
-        # --- Optional random crop ------------------------------------------
-        if self.crop_h and self.crop_w and H >= self.crop_h and W >= self.crop_w:
-            y0 = np.random.randint(0, H - self.crop_h + 1)
-            x0 = np.random.randint(0, W - self.crop_w + 1)
-            therm = therm[:, y0:y0+self.crop_h, x0:x0+self.crop_w]
-            H2, W2 = self.crop_h, self.crop_w
-        else:
-            H2, W2 = H, W
-
-        # --- Paired RGB (optional) -----------------------------------------
+        # --- Paired RGB (optional), at the size of the IR image ------------
         rgb = None
         if self.rgb_dir:
             for ext in self.IMG_EXTS:
                 p = os.path.join(self.rgb_dir, name + ext)
                 if os.path.exists(p):
-                    rgb = np.array(_PIL_Image.open(p).convert('RGB'))
+                    _pil = _PIL_Image.open(p).convert('RGB')
+                    if _pil.size != (W, H):  # PIL size is (width, height)
+                        _pil = _pil.resize((W, H), _PIL_Image.BILINEAR)
+                    rgb = np.array(_pil, dtype=np.float32) / 255.0
                     break
-        if rgb is not None:
-            # rgb is uint8 HWC from PIL; resize before float conversion
-            if rgb.shape[:2] != (H2, W2):
-                rgb = np.array(_PIL_Image.fromarray(rgb).resize((W2, H2), _PIL_Image.BILINEAR))
-            if self.crop_h and self.crop_w and H >= self.crop_h and W >= self.crop_w:
-                # crop already applied to therm; apply same crop to rgb loaded at full res
-                orig_h, orig_w = H, W
-                rgb_full_path = self.paths[idx].replace(
-                    os.path.basename(self.paths[idx]),
-                    name + os.path.splitext(self.paths[idx])[1])
-                if os.path.exists(rgb_full_path):
-                    rgb_full = np.array(_PIL_Image.open(rgb_full_path).convert('RGB'))
-                    if rgb_full.shape[:2] != (orig_h, orig_w):
-                        rgb_full = np.array(
-                            _PIL_Image.fromarray(rgb_full).resize((orig_w, orig_h), _PIL_Image.BILINEAR))
-                    rgb = rgb_full[y0:y0+H2, x0:x0+W2] if 'y0' in dir() else rgb
-            rgb = rgb.astype(np.float32) / 255.0
         if rgb is None:
-            rgb = np.ones((H2, W2, 3), dtype=np.float32) * 0.5
+            rgb = np.ones((H, W, 3), dtype=np.float32) * 0.5
+
+        # --- Optional random crop, the same window in both -----------------
+        if self.crop_h and self.crop_w and H >= self.crop_h and W >= self.crop_w:
+            y0 = np.random.randint(0, H - self.crop_h + 1)
+            x0 = np.random.randint(0, W - self.crop_w + 1)
+            rgb   = rgb  [y0:y0+self.crop_h, x0:x0+self.crop_w]
+            therm = therm[:, y0:y0+self.crop_h, x0:x0+self.crop_w]
 
         # --- Normalise RGB -------------------------------------------------
         rgb = (rgb - self.mean) / self.std
@@ -304,11 +349,12 @@ class SingleFrameIRDataset(Dataset):
             'data':        rgb,
             'thermal_seq': therm,
             'T_amb':       torch.tensor(T_amb, dtype=torch.float32),
+            'times':       torch.arange(self.num_frames, dtype=torch.float32) * self.thermal_dt,
             'name':        name,
         }
 
 
-def build_llvip_dataset(data_dir, split, num_frames, crop_h, crop_w):
+def build_llvip_dataset(data_dir, split, num_frames, crop_h, crop_w, thermal_dt=0.1):
     """
     Build SingleFrameIRDataset from LLVIP directory layout:
         <data-dir>/infrared/{train|test}/*.jpg
@@ -323,10 +369,11 @@ def build_llvip_dataset(data_dir, split, num_frames, crop_h, crop_w):
         rgb_dir = os.path.join(data_dir, 'visible')
     rgb_dir = rgb_dir if os.path.isdir(rgb_dir) else None
     return SingleFrameIRDataset(ir_dir, rgb_dir=rgb_dir,
-                                 num_frames=num_frames, crop_h=crop_h, crop_w=crop_w)
+                                 num_frames=num_frames, crop_h=crop_h, crop_w=crop_w,
+                                 thermal_dt=thermal_dt)
 
 
-def build_flir_dataset(data_dir, split, num_frames, crop_h, crop_w):
+def build_flir_dataset(data_dir, split, num_frames, crop_h, crop_w, thermal_dt=0.1):
     """
     Build SingleFrameIRDataset from FLIR ADAS directory layout.
 
@@ -354,7 +401,8 @@ def build_flir_dataset(data_dir, split, num_frames, crop_h, crop_w):
     if os.path.isdir(v2_ir):
         rgb_dir = v2_rgb if os.path.isdir(v2_rgb) else None
         return SingleFrameIRDataset(v2_ir, rgb_dir=rgb_dir,
-                                    num_frames=num_frames, crop_h=crop_h, crop_w=crop_w)
+                                    num_frames=num_frames, crop_h=crop_h, crop_w=crop_w,
+                                    thermal_dt=thermal_dt)
 
     # If split_key was val but only train exists (user ran --split train on v2)
     # treat entire train dir as the corpus regardless of split flag
@@ -363,7 +411,8 @@ def build_flir_dataset(data_dir, split, num_frames, crop_h, crop_w):
         v2_rgb_train = os.path.join(data_dir, 'images_rgb_train', 'data')
         rgb_dir = v2_rgb_train if os.path.isdir(v2_rgb_train) else None
         return SingleFrameIRDataset(v2_ir_train, rgb_dir=rgb_dir,
-                                    num_frames=num_frames, crop_h=crop_h, crop_w=crop_w)
+                                    num_frames=num_frames, crop_h=crop_h, crop_w=crop_w,
+                                    thermal_dt=thermal_dt)
 
     # --- FLIR ADAS v1 / legacy flat layout --------------------------------
     for subdir in ('thermal_8_bit', os.path.join('images', 'thermal'), 'thermal'):
@@ -381,7 +430,8 @@ def build_flir_dataset(data_dir, split, num_frames, crop_h, crop_w):
             break
 
     return SingleFrameIRDataset(ir_dir, rgb_dir=rgb_dir,
-                                 num_frames=num_frames, crop_h=crop_h, crop_w=crop_w)
+                                 num_frames=num_frames, crop_h=crop_h, crop_w=crop_w,
+                                 thermal_dt=thermal_dt)
 
 
 # ---------------------------------------------------------------------------
@@ -404,7 +454,18 @@ class TeeLogger:
         self.logger.info(msg)
 
 
-def train_one_epoch(encoder, pde_loss, loader, optimizer, device, epoch, num_epochs, log):
+def accepts_times(module):
+    """True if the module's forward takes the optional `times` argument."""
+    return 'times' in inspect.signature(module.forward).parameters
+
+
+def train_one_epoch(encoder, pde_loss, loader, optimizer, device, epoch, num_epochs, log,
+                    encoder_times=False, loss_times=False):
+    """One epoch of the PDE loss.
+
+    encoder_times, loss_times: whether to pass the frame times to the encoder and to
+    the loss (see accepts_times). A loss without them uses its fixed time step.
+    """
     encoder.train()
     total_pde = 0.0
     n = 0
@@ -415,8 +476,12 @@ def train_one_epoch(encoder, pde_loss, loader, optimizer, device, epoch, num_epo
         therm = batch['thermal_seq'].to(device, non_blocking=True)
         T_amb = batch['T_amb'].to(device, non_blocking=True).view(-1, 1, 1, 1)
 
-        alpha_map, k_map, _ = encoder(therm, rgb)
-        loss, _ = pde_loss(therm, alpha_map, k_map, T_amb)
+        times = batch['times'].to(device, non_blocking=True)
+
+        alpha_map, k_map, _ = encoder(
+            therm, rgb, **({'times': times} if encoder_times else {}))
+        loss, _ = pde_loss(
+            therm, alpha_map, k_map, T_amb, **({'times': times} if loss_times else {}))
 
         optimizer.zero_grad()
         loss.backward()
@@ -447,18 +512,30 @@ def main():
                             'kfuji     — RGB/ + Thermal/*.npy layout (default)\n'
                             'llvip     — LLVIP: infrared/{train|test}/*.jpg + visible/\n'
                             'flir      — FLIR ADAS: thermal_8_bit/*.jpg + rgb/\n'
-                            'ir_images — single-frame IR images directly in --data-dir'
+                            'ir_images — single-frame IR images directly in --data-dir\n'
+                            'All but kfuji are still images and need --allow-static-images.'
                         ))
+    parser.add_argument('--allow-static-images', action='store_true',
+                        help='Accept still-image corpora (formats llvip, flir, ir_images and '
+                             'extra dirs without a Thermal/ folder). ' + STILL_IMAGE_REASON)
     parser.add_argument('--split',       default='train',  choices=['train', 'test', 'all'],
                         help='"train" uses train.txt, "test" uses test.txt, '
-                             '"all" scans all .npy files in Thermal/')
+                             '"all" scans all .npy files in Thermal/. Applies to '
+                             '--extra-dirs with a Thermal/ folder as well')
     parser.add_argument('--extra-dirs',  default='',
-                        help='Comma-separated extra data dirs (same layout) for larger corpus')
+                        help='Comma-separated extra data dirs for a larger corpus: RGB/ + '
+                             'Thermal/ folders, or folders of still IR images')
     parser.add_argument('--epochs',      type=int, default=30)
     parser.add_argument('--batch-size',  type=int, default=4)
     parser.add_argument('--lr',          type=float, default=6e-4)
     parser.add_argument('--weight-decay',type=float, default=1e-2)
     parser.add_argument('--num-frames',  type=int, default=4)
+    parser.add_argument('--thermal-dt',  type=float, default=0.1,
+                        help='Seconds between frames for samples without a Times/ file '
+                             '(default 0.1)')
+    parser.add_argument('--thermal-encoder', default='per_frame', choices=THERMAL_ENCODERS,
+                        help='Thermal branch to pretrain (default per_frame). Must be the one '
+                             'the checkpoint is used with in train_synthetic.py')
     parser.add_argument('--crop-h',      type=int, default=None,
                         help='Random crop height (None = use full image)')
     parser.add_argument('--crop-w',      type=int, default=None,
@@ -468,6 +545,8 @@ def main():
                         help='Output checkpoint path (default: logs/physics_pretrain_<ts>/physics_encoder.pth)')
     parser.add_argument('--seed',        type=int, default=42)
     args = parser.parse_args()
+    if not args.thermal_dt > 0:
+        parser.error(f'--thermal-dt must be positive, got {args.thermal_dt}')
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -475,6 +554,22 @@ def main():
     # Resolve paths
     if not os.path.isabs(args.data_dir):
         args.data_dir = os.path.join(_ROOT, args.data_dir)
+    extra_dirs = [d if os.path.isabs(d) else os.path.join(_ROOT, d)
+                  for d in (d.strip() for d in args.extra_dirs.split(',')) if d]
+
+    # Still-image corpora, checked before anything is written
+    still = []
+    if args.dataset_format in STILL_IMAGE_FORMATS:
+        still.append(f'--data-dir {args.data_dir} (format {args.dataset_format})')
+    for extra in extra_dirs:
+        if not os.path.isdir(extra):
+            raise FileNotFoundError(f'--extra-dirs: folder not found: {extra}')
+        if not os.path.isdir(os.path.join(extra, 'Thermal')):
+            still.append(f'--extra-dirs {extra} (no Thermal/ folder)')
+    if still and not args.allow_static_images:
+        parser.error('still-image data: ' + '; '.join(still) + '. ' + STILL_IMAGE_REASON
+                     + ' Use recorded sequences, or pass --allow-static-images to train on '
+                       'them anyway.')
 
     # Log / checkpoint dir
     if args.out_ckpt:
@@ -498,57 +593,65 @@ def main():
     log.info(f'  Epochs:     {args.epochs}')
     log.info(f'  Batch size: {args.batch_size}')
     log.info(f'  LR:         {args.lr}')
+    log.info(f'  Encoder:    {args.thermal_encoder}')
+    log.info(f'  Frame step: {args.thermal_dt} s where a sample has no Times/ file')
     log.info('=' * 60)
+    if still:
+        log.info('  WARNING (--allow-static-images): ' + STILL_IMAGE_REASON)
+        for item in still:
+            log.info(f'    still images: {item}')
 
     # --- Datasets -----------------------------------------------------------
     fmt = args.dataset_format
 
-    if fmt == 'kfuji':
-        split_file = None
-        if args.split == 'train':
-            split_file = os.path.join(args.data_dir, 'train.txt')
-        elif args.split == 'test':
-            split_file = os.path.join(args.data_dir, 'test.txt')
-        main_ds = UnlabeledThermalDataset(
-            args.data_dir, split_file=split_file,
+    def build_sequence_dataset(data_dir):
+        """RGB/ + Thermal/ folder, restricted to the samples of --split."""
+        split_file = None if args.split == 'all' \
+            else os.path.join(data_dir, f'{args.split}.txt')
+        ds = UnlabeledThermalDataset(
+            data_dir, split_file=split_file,
             num_frames=args.num_frames, crop_h=args.crop_h, crop_w=args.crop_w,
+            thermal_dt=args.thermal_dt,
         )
+        if len(ds):
+            # Some prepared folders (CART_HR) store one image repeated as a sequence.
+            first = np.load(os.path.join(ds.thermal_dir, ds.names[0] + '.npy'), mmap_mode='r')
+            if (first == first[:1]).all():
+                log.info(f'  WARNING: all frames of the first sample of {data_dir} are '
+                         'identical. ' + STILL_IMAGE_REASON)
+        return ds
+
+    if fmt == 'kfuji':
+        main_ds = build_sequence_dataset(args.data_dir)
     elif fmt == 'llvip':
         main_ds = build_llvip_dataset(
             args.data_dir, args.split,
-            args.num_frames, args.crop_h, args.crop_w,
+            args.num_frames, args.crop_h, args.crop_w, args.thermal_dt,
         )
     elif fmt == 'flir':
         main_ds = build_flir_dataset(
             args.data_dir, args.split,
-            args.num_frames, args.crop_h, args.crop_w,
+            args.num_frames, args.crop_h, args.crop_w, args.thermal_dt,
         )
     else:  # ir_images — images directly in data_dir
         main_ds = SingleFrameIRDataset(
             args.data_dir, num_frames=args.num_frames,
-            crop_h=args.crop_h, crop_w=args.crop_w,
+            crop_h=args.crop_h, crop_w=args.crop_w, thermal_dt=args.thermal_dt,
         )
 
     datasets = [main_ds]
 
-    # Extra directories (always treated as kfuji npy format unless --dataset-format overrides)
-    for extra in [d.strip() for d in args.extra_dirs.split(',') if d.strip()]:
-        if not os.path.isabs(extra):
-            extra = os.path.join(_ROOT, extra)
-        if os.path.isdir(extra):
-            # Extra dirs: try kfuji npy first, fall back to IR images
-            npy_thermal = os.path.join(extra, 'Thermal')
-            if os.path.isdir(npy_thermal):
-                datasets.append(UnlabeledThermalDataset(
-                    extra, num_frames=args.num_frames,
-                    crop_h=args.crop_h, crop_w=args.crop_w,
-                ))
-            else:
-                datasets.append(SingleFrameIRDataset(
-                    extra, num_frames=args.num_frames,
-                    crop_h=args.crop_h, crop_w=args.crop_w,
-                ))
-            log.info(f'  Extra dir:  {extra}')
+    # Extra directories: sequences if there is a Thermal/ folder, still images otherwise
+    for extra in extra_dirs:
+        if os.path.isdir(os.path.join(extra, 'Thermal')):
+            extra_ds = build_sequence_dataset(extra)
+        else:
+            extra_ds = SingleFrameIRDataset(
+                extra, num_frames=args.num_frames,
+                crop_h=args.crop_h, crop_w=args.crop_w, thermal_dt=args.thermal_dt,
+            )
+        datasets.append(extra_ds)
+        log.info(f'  Extra dir:  {extra}  ({len(extra_ds)} samples)')
 
     if len(datasets) > 1:
         from torch.utils.data import ConcatDataset
@@ -566,11 +669,20 @@ def main():
         drop_last=True,
         pin_memory=torch.cuda.is_available(),
     )
+    if len(loader) == 0:
+        raise ValueError(f'{len(dataset)} samples do not fill one batch of {args.batch_size}')
 
     # --- Model + loss -------------------------------------------------------
     encoder  = PhysicsEncoder(hidden_dim=64, out_dim=64,
-                               num_temporal_frames=args.num_frames).to(device)
-    pde_loss = PDEResidualLoss(dt=0.1, dx=1.0, smoothness_weight=0.01, range_weight=0.001).to(device)
+                               num_temporal_frames=args.num_frames,
+                               thermal_encoder=args.thermal_encoder,
+                               thermal_dt=args.thermal_dt).to(device)
+    pde_loss = PDEResidualLoss(dt=args.thermal_dt, dx=1.0, smoothness_weight=0.01, range_weight=0.001).to(device)
+    encoder_times = accepts_times(encoder)
+    loss_times    = accepts_times(pde_loss)
+    if not loss_times:
+        log.info(f'  WARNING: this version of the physics loss takes no frame times; it assumes '
+                 f'{args.thermal_dt} s between frames for every sample')
 
     total_params = sum(p.numel() for p in encoder.parameters()) / 1e6
     log.info(f'  PhysicsEncoder params: {total_params:.2f}M\n')
@@ -584,7 +696,8 @@ def main():
     best_loss = float('inf')
     for epoch in range(1, args.epochs + 1):
         avg_pde = train_one_epoch(
-            encoder, pde_loss, loader, optimizer, device, epoch, args.epochs, log)
+            encoder, pde_loss, loader, optimizer, device, epoch, args.epochs, log,
+            encoder_times=encoder_times, loss_times=loss_times)
         scheduler.step()
 
         if avg_pde < best_loss:
@@ -603,6 +716,7 @@ def main():
         'best_pde_loss':       best_loss,
         'model_state':         model_state_partial,   # partial SyntheticModel state
         'encoder_state_dict':  encoder_state,         # raw PhysicsEncoder weights
+        'thermal_encoder':     args.thermal_encoder,
         'args':                vars(args),
     }, out_ckpt)
 
@@ -612,6 +726,10 @@ def main():
     log.info(f'  python tools/train_synthetic.py \\')
     log.info(f'      --data-dir {args.data_dir} \\')
     log.info(f'      --stage2-only {out_ckpt} \\')
+    if args.thermal_encoder != 'per_frame':
+        log.info(f'      --thermal-encoder {args.thermal_encoder} \\')
+    if args.thermal_dt != parser.get_default('thermal_dt'):
+        log.info(f'      --thermal-dt {args.thermal_dt} \\')
     log.info(f'      --img-h <H> --img-w <W>')
 
 

@@ -12,6 +12,10 @@ Usage:
         --flir-dir datasets/FLIR_ADAS_Person \\
         --fruit-dir datasets/HiddenFruits_LowContrast \\
         --devices 0
+
+The model is rebuilt from the settings stored in the checkpoint and every weight has to
+fit; otherwise the script stops. For a checkpoint without stored settings (model_config),
+--backbone, --num-frames, --img-h and --img-w describe the model.
 """
 
 import os
@@ -35,8 +39,9 @@ _ts_spec = importlib.util.spec_from_file_location(
 )
 _ts = importlib.util.module_from_spec(_ts_spec)
 _ts_spec.loader.exec_module(_ts)
-SyntheticModel = _ts.SyntheticModel
 compute_miou   = _ts.compute_miou
+
+from tools.inspect_checkpoint import load_model_for_eval
 
 
 def parse_args():
@@ -54,8 +59,10 @@ def parse_args():
 
 @torch.no_grad()
 def eval_dataset(model, setting, split_file, device, num_frames,
-                 num_classes, label_str, val_hw=None):
-    """Evaluate model on a dataset; returns (mIoU, avg_prediction_entropy)."""
+                 num_classes, label_str, val_hw=None, frame_interval=0.1):
+    """Evaluate model on a dataset; returns (mIoU, avg_prediction_entropy).
+
+    frame_interval: seconds between frames, for samples without a Times/ file."""
     mean = [0.485, 0.456, 0.406]
     std  = [0.229, 0.224, 0.225]
 
@@ -66,7 +73,7 @@ def eval_dataset(model, setting, split_file, device, num_frames,
     val_pre = ThermalSequenceValPre(mean=mean, std=std)
     dataset = ThermalSequenceDataset(
         setting=s, split_name='val',
-        preprocess=val_pre, num_frames=num_frames,
+        preprocess=val_pre, num_frames=num_frames, frame_interval=frame_interval,
     )
     print(f'\n  Evaluating on {label_str}: {len(dataset)} samples...', flush=True)
 
@@ -80,6 +87,7 @@ def eval_dataset(model, setting, split_file, device, num_frames,
         sample = dataset[i]
         rgb   = sample['data'].unsqueeze(0).to(device)
         therm = sample['thermal_seq'].unsqueeze(0).to(device)
+        times = sample['times'].unsqueeze(0).to(device)
         lbl   = sample['label'].numpy()
 
         # Resize to training resolution (avoids OOM and positional-embedding mismatch)
@@ -87,7 +95,7 @@ def eval_dataset(model, setting, split_file, device, num_frames,
             rgb   = F.interpolate(rgb,   size=val_hw, mode='bilinear', align_corners=False)
             therm = F.interpolate(therm, size=val_hw, mode='bilinear', align_corners=False)
 
-        seg_out = model(rgb, therm)              # [1, C, H_train, W_train]
+        seg_out = model(rgb, therm, times=times)  # [1, C, H_train, W_train]
 
         # Compute per-pixel entropy at training resolution (before output resize)
         probs   = torch.softmax(seg_out, dim=1)  # [1, C, H, W]
@@ -131,32 +139,11 @@ def main():
     device = torch.device(f'cuda:{args.devices.split(",")[0]}'
                           if torch.cuda.is_available() else 'cpu')
 
-    # Build model
-    model = SyntheticModel(
-        num_classes=2,
-        physics_hidden_dim=64,
-        physics_out_dim=64,
-        num_temporal_frames=args.num_frames,
-        decoder_dim=128,
-        pcaf_num_heads=4,
-        img_size=(args.img_h, args.img_w),
-        backbone_type=args.backbone,
-        temporal_pcaf=False,
-        w_contrast=0.0,
-    ).to(device)
-
-    # Load checkpoint
     print(f'Loading checkpoint: {args.ckpt}', flush=True)
-    ckpt = torch.load(args.ckpt, map_location=device)
-    if isinstance(ckpt, dict) and 'model_state' in ckpt:
-        state = ckpt['model_state']
-    elif isinstance(ckpt, dict) and 'model' in ckpt:
-        state = ckpt['model']
-    else:
-        state = ckpt
-    state = {k.replace('module.', ''): v for k, v in state.items()}
-    missing, unexpected = model.load_state_dict(state, strict=False)
-    print(f'Loaded (missing={len(missing)}, unexpected={len(unexpected)})', flush=True)
+    model, cfg = load_model_for_eval(
+        args.ckpt, device, passes_times=True, num_classes=2, backbone_type=args.backbone,
+        num_frames=args.num_frames, img_size=(args.img_h, args.img_w))
+    ckpt = torch.load(args.ckpt, map_location='cpu')
 
     # ---- Fruit evaluation ----
     fruit_setting = {
@@ -177,7 +164,7 @@ def main():
         model, fruit_setting,
         os.path.join(args.fruit_dir, 'test.txt'),
         device, args.num_frames, 2, 'Fruit (HiddenFruits_LowContrast)',
-        val_hw=val_hw,
+        val_hw=val_hw, frame_interval=cfg['thermal_dt'],
     )
 
     # ---- FLIR person evaluation ----
@@ -198,7 +185,7 @@ def main():
         model, flir_setting,
         os.path.join(args.flir_dir, 'test.txt'),
         device, args.num_frames, 2, 'FLIR ADAS Person (zero-shot)',
-        val_hw=val_hw,
+        val_hw=val_hw, frame_interval=cfg['thermal_dt'],
     )
 
     print('\n' + '=' * 55)

@@ -260,6 +260,7 @@ class HiddenObjectsTask2(nn.Module):
         count_gt: torch.Tensor = None,
         T_amb: torch.Tensor = None,
         thermal_seq2: torch.Tensor = None,  # second augmented view for cross-species transfer
+        times: torch.Tensor = None,
     ):
         """
         Args:
@@ -270,6 +271,9 @@ class HiddenObjectsTask2(nn.Module):
             T_amb:        [B, 1, H, W]    Ambient temperature (optional).
             thermal_seq2: [B, T, H, W]    Second thermal view for contrastive
                                           loss (cross-species transfer, optional).
+            times:        [B, T] or [T]   Frame times in seconds, strictly increasing
+                                          (optional; also used for thermal_seq2).
+                                          None: frames are cfg.thermal_dt apart.
 
         Returns:
             During inference (label=None):  seg_out [B, num_classes, H, W]
@@ -282,9 +286,9 @@ class HiddenObjectsTask2(nn.Module):
         # ------------------------------------------------------------------
         if self.temporal_pcaf:
             alpha_map, k_map, f_phy, f_phy_temporal = \
-                self.physics_encoder.forward_temporal(thermal_seq, rgb)
+                self.physics_encoder.forward_temporal(thermal_seq, rgb, times=times)
         else:
-            alpha_map, k_map, f_phy = self.physics_encoder(thermal_seq, rgb)
+            alpha_map, k_map, f_phy = self.physics_encoder(thermal_seq, rgb, times=times)
             f_phy_temporal = None
         # alpha_map: [B, 1, H, W]
         # k_map:     [B, 1, H, W]
@@ -342,7 +346,8 @@ class HiddenObjectsTask2(nn.Module):
         losses['seg'] = seg_loss
 
         # 2. PDE residual loss (physics consistency from the PhysicsEncoder)
-        phy_loss, phy_dict = self.physics_loss(thermal_seq, alpha_map, k_map, T_amb)
+        phy_loss, phy_dict = self.physics_loss(
+            thermal_seq, alpha_map, k_map, T_amb, times=times)
         losses['pde']    = phy_loss
         losses['pde_sub'] = phy_dict
 
@@ -360,7 +365,7 @@ class HiddenObjectsTask2(nn.Module):
 
         # 4. Contrastive loss for cross-species transfer
         if thermal_seq2 is not None and self.w_contrast > 0:
-            _, _, f_phy2 = self.physics_encoder(thermal_seq2, rgb)
+            _, _, f_phy2 = self.physics_encoder(thermal_seq2, rgb, times=times)
             # Pool f_phy to [B, D] for contrastive loss
             z1 = f_phy.mean(dim=[2, 3])
             z2 = f_phy2.mean(dim=[2, 3])
@@ -389,6 +394,7 @@ class HiddenObjectsTask2(nn.Module):
         rgb: torch.Tensor,
         thermal_seq: torch.Tensor,
         T_amb: torch.Tensor = None,
+        times: torch.Tensor = None,
     ):
         """
         Stage 1 forward pass: self-supervised PDE pre-training.
@@ -403,14 +409,16 @@ class HiddenObjectsTask2(nn.Module):
             rgb:         [B, 3, H, W]
             thermal_seq: [B, T, H, W]
             T_amb:       optional ambient temperature
+            times:       [B, T] or [T] frame times in seconds (optional; None:
+                         frames are cfg.thermal_dt apart)
 
         Returns:
             pde_loss:    Scalar PDE residual loss.
             losses_dict: Dict of individual loss components.
         """
-        alpha_map, k_map, _ = self.physics_encoder(thermal_seq, rgb)
+        alpha_map, k_map, _ = self.physics_encoder(thermal_seq, rgb, times=times)
         pde_loss, losses_dict = self.physics_loss(
-            thermal_seq, alpha_map, k_map, T_amb
+            thermal_seq, alpha_map, k_map, T_amb, times=times
         )
         return pde_loss, losses_dict
 

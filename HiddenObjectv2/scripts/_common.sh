@@ -20,6 +20,12 @@
 #        run_bg GPU LOG CMD...      run CMD on GPU with its output in LOG
 #        wait_bg                    wait for the jobs started with run_bg; names the log of
 #                                   each job that failed and returns 1 if any did
+#        read_score LOG             print the score of a train.log of tools/train_synthetic.py
+#                                   and its kind: "0.6123 test" is the final test score of a
+#                                   run with a validation split, "0.6123 selection" the best
+#                                   score on the split that selected the checkpoint. "? -" if
+#                                   the log is missing or holds no score
+#        score_label KIND           the words for a kind printed by read_score
 
 SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPTS_DIR/.." && pwd)"
@@ -107,4 +113,28 @@ wait_bg() {
     fi
     _BG_FAILED=0
     return "$rc"
+}
+
+read_score() {
+    local log="$1" score
+    # The line "Test mIoU = ..." just before the summary has "=" and does not match
+    score=$(grep -oP '^\s*Test mIoU:\s+\K[0-9.]+' "$log" 2>/dev/null | tail -1) || score=""
+    if [ -n "$score" ]; then
+        echo "$score test"
+        return 0
+    fi
+    score=$(grep "New best mIoU" "$log" 2>/dev/null | tail -1 | grep -oP 'mIoU=\K[0-9.]+') || score=""
+    if [ -n "$score" ]; then
+        echo "$score selection"
+    else
+        echo "? -"
+    fi
+}
+
+score_label() {
+    case "$1" in
+        test)      echo "  (test score)" ;;
+        selection) echo "  (best score on the split that selected the checkpoint)" ;;
+        *)         echo "  (no score in the log)" ;;
+    esac
 }

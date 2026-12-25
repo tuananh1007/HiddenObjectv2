@@ -15,6 +15,50 @@ Logs saved to: logs/synthetic_YYYYMMDD_HHMMSS/
   tb/              TensorBoard event files (optional)
   ckpt/            model checkpoints (.pth)
 
+Splits: <data-dir>/train.txt, val.txt (optional) and test.txt.
+  With a validation file (--val-file, or <data-dir>/val.txt if it exists),
+  best.pth is the checkpoint with the highest validation mIoU, and it is scored
+  once on the test file after training ("Test mIoU"). Without one, the test file
+  selects the checkpoint, as in earlier versions; the reported score is then
+  biased upwards and a warning says so.
+
+Time:
+  --thermal-dt S       seconds between frames (default 0.1) for samples without a
+                       Times/<sample>.npy file. Times/ files take precedence.
+                       A line in the log says when the dataset has no Times/ folder.
+  --thermal-encoder    per_frame (default; the output does not depend on the order
+                       of the frames), factored3d ((2+1)D convolutions over time),
+                       or features (per-pixel mean, slope, curvature, decay rate
+                       and Laplacian computed with the frame times; not available
+                       with --temporal-pcaf).
+  --time-mode          control experiment applied to the frames of every split:
+                       shuffle, reverse, repeat_first or repeat_mean.
+Controls:
+  --w-pde W            weight of the PDE loss in Stage 2 (default 0.1).
+  --fix-gamma0         keep the count-guided gate scalar at zero, which makes the
+                       gate an identity.
+  --allow-partial-pretrain
+                       let --stage2-only start although some physics_encoder
+                       tensors are absent from the checkpoint or have another
+                       shape (they stay randomly initialised).
+  --moco-legacy-init   with --use-moco, do not copy the query encoder into the
+                       momentum encoder at the start of Stage 2. Earlier versions
+                       behaved this way: the momentum encoder then starts Stage 2
+                       without the weights of Stage 1 or --stage2-only. Only for
+                       reproducing earlier runs.
+
+Checkpoint contents (all files):
+  epoch          global epoch (for Stage 1 files, the Stage 1 epoch)
+  model_state    state dict of SyntheticModel
+  model_config   dict: every constructor argument of SyntheticModel, plus 'data'
+                 (--data-dir as given) and 'num_frames'. Read it back with
+                 build_model_from_checkpoint().
+  time_mode      the --time-mode the model was trained with
+  moco_legacy_init  whether --moco-legacy-init was given
+  best.pth adds  miou, object_iou  (on the split that selected it)
+  s1_epoch_*.pth and s2_epoch_*.pth add  stage, opt_state
+  s2_epoch_*.pth adds  best_miou, best_epoch
+
 Usage:
   # Stub backbone (fast, no special deps)
   python tools/train_synthetic.py \\
@@ -32,7 +76,9 @@ import os
 import sys
 import time
 import argparse
+import inspect
 import logging
+import warnings
 
 # Must be set before importing torch / initialising CUDA.
 # The 7×7 depthwise conv in SGCA.local_ctx allocates a ~1.28 GiB im2col
@@ -56,7 +102,7 @@ _HERE  = os.path.dirname(os.path.abspath(__file__))
 _ROOT  = os.path.dirname(_HERE)                  # Code/HiddenObjectv2/
 sys.path.insert(0, _ROOT)
 
-from models.encoders.physics_encoder import PhysicsEncoder
+from models.encoders.physics_encoder import PhysicsEncoder, THERMAL_ENCODERS
 from models.fusion.pcaf import MultiScalePCAF, MultiScaleTemporalPCAF
 from models.decoders.physics_decoder import PhysicsDecoder
 from models.attention.count_guided_attention import CountGuidedSpatialAttention
@@ -65,6 +111,7 @@ from dataloader.thermal_sequence_dataset import (
     ThermalSequenceDataset,
     ThermalSequenceTrainPre,
     ThermalSequenceValPre,
+    TIME_MODES,
 )
 
 try:
@@ -79,7 +126,7 @@ except ImportError:
 # ===========================================================================
 
 @torch.no_grad()
-def _augment_thermal_view(thermal_seq: torch.Tensor) -> torch.Tensor:
+def _augment_thermal_view(thermal_seq: torch.Tensor, times: torch.Tensor = None):
     """
     Create a second augmented view of a thermal sequence for contrastive learning.
 
@@ -96,8 +143,10 @@ def _augment_thermal_view(thermal_seq: torch.Tensor) -> torch.Tensor:
 
     Args:
         thermal_seq: [B, T, H, W]  float32 thermal frames.
+        times:       [B, T]        frame times (optional).
     Returns:
-        augmented:   [B, T, H, W]  float32 second view.
+        augmented:   [B, T, H, W]  float32 second view; if times is given,
+        (augmented, times2) with the times of the augmented frames.
     """
     B, T, H, W = thermal_seq.shape
     aug = thermal_seq.clone()
@@ -118,12 +167,16 @@ def _augment_thermal_view(thermal_seq: torch.Tensor) -> torch.Tensor:
         aug_interp = F.interpolate(aug_5d, size=(T, H, W),
                                    mode='trilinear', align_corners=False)
         aug = aug_interp.squeeze(1)                               # [B, T, H, W]
+        if times is not None:
+            # Same interpolation along time, so each new frame keeps its real time
+            times = F.interpolate(times[:, keep].unsqueeze(1), size=T,
+                                  mode='linear', align_corners=False).squeeze(1)
 
     # 3. Random horizontal flip (same decision for all frames in the batch)
     if torch.rand(1).item() > 0.5:
         aug = aug.flip(dims=[-1])
 
-    return aug
+    return aug if times is None else (aug, times)
 
 
 # ===========================================================================
@@ -178,7 +231,7 @@ def _build_vmamba(backbone_name: str, pretrained=None):
     Build a VMamba backbone.  Returns (backbone, channels).
     channels = [C1, C2, C3, C4] finest→coarsest.
     """
-    from models.encoders.dual_vmamba import vssm_tiny, vssm_small, vssm_base
+    from models.encoders.dual_vmamba import vssm_tiny, vssm_small
     if backbone_name == 'vmamba_tiny':
         return vssm_tiny(pretrained=pretrained), [96, 192, 384, 768]
     elif backbone_name == 'vmamba_small':
@@ -219,8 +272,19 @@ class SyntheticModel(nn.Module):
         moco_proj_dim: int = 128,      # projection head output dim for MoCo
         ablate_alpha: bool = False,   # Ablation: hold alpha_map = alpha_min constant
         ablate_k: bool = False,       # Ablation: hold k_map = k_min constant
+        thermal_encoder: str = 'per_frame',  # 'per_frame' | 'factored3d' | 'features'
+        w_pde: float = 0.1,           # weight of the PDE loss in Stage 2
     ):
+        # Every constructor argument, so that a checkpoint can rebuild this model
+        # (see build_model_from_checkpoint). Taken before any other local exists.
+        _args = {k: v for k, v in locals().items() if k not in ('self', '__class__')}
         super().__init__()
+        if temporal_pcaf and thermal_encoder == 'features':
+            raise ValueError("temporal_pcaf needs per-frame features, which "
+                             "thermal_encoder='features' does not produce")
+        _args['img_size'] = tuple(int(v) for v in img_size)
+        self.model_config  = _args
+        self.w_pde         = w_pde
         self.num_classes   = num_classes
         self.img_size      = img_size
         self.temporal_pcaf = temporal_pcaf
@@ -231,6 +295,8 @@ class SyntheticModel(nn.Module):
             num_temporal_frames=num_temporal_frames,
             ablate_alpha=ablate_alpha,
             ablate_k=ablate_k,
+            thermal_encoder=thermal_encoder,
+            thermal_dt=thermal_dt,
         )
 
         # Count-Guided Spatial Attention: inserted between PhysicsEncoder and PCAF.
@@ -280,6 +346,8 @@ class SyntheticModel(nn.Module):
         # MoCo v2: momentum encoder + projection heads + queue
         self.use_moco = use_moco
         if use_moco:
+            # Copies of the random weights. The trainer copies again at the start of
+            # Stage 2, see moco_sync_momentum().
             self.encoder_k = copy.deepcopy(self.physics_encoder)
             for p in self.encoder_k.parameters():
                 p.requires_grad_(False)
@@ -298,20 +366,29 @@ class SyntheticModel(nn.Module):
             self.moco_queue_size = moco_queue_size
             self.moco_momentum   = moco_momentum
 
-    def forward_physics_pretrain(self, rgb, thermal_seq, T_amb=None):
-        """Stage 1: PDE residual only, no labels required."""
-        alpha_map, k_map, _ = self.physics_encoder(thermal_seq, rgb)
-        pde_loss, pde_dict = self.pde_loss(thermal_seq, alpha_map, k_map, T_amb)
+    def forward_physics_pretrain(self, rgb, thermal_seq, T_amb=None, times=None):
+        """Stage 1: PDE residual only, no labels required.
+
+        times: [B, T] frame times in seconds; None means thermal_dt apart."""
+        alpha_map, k_map, _ = self.physics_encoder(thermal_seq, rgb, times=times)
+        pde_loss, pde_dict = self.pde_loss(thermal_seq, alpha_map, k_map, T_amb, times=times)
         return pde_loss, pde_dict
 
     def forward(self, rgb, thermal_seq, label=None, count_gt=None, T_amb=None,
-                thermal_seq2=None):
-        """Stage 2: full forward with all losses."""
+                thermal_seq2=None, times=None, times2=None):
+        """Stage 2: full forward with all losses (logits only if label is None).
+
+        count_gt: [B] object counts; samples with a negative count (no count
+                  available) are left out of both count losses.
+        times:    [B, T] frame times in seconds; None means thermal_dt apart.
+        times2:   frame times of thermal_seq2; None means the same as times."""
+        if times2 is None:
+            times2 = times
         if self.temporal_pcaf:
             alpha_map, k_map, f_phy, f_phy_temporal = \
-                self.physics_encoder.forward_temporal(thermal_seq, rgb)
+                self.physics_encoder.forward_temporal(thermal_seq, rgb, times=times)
         else:
-            alpha_map, k_map, f_phy = self.physics_encoder(thermal_seq, rgb)
+            alpha_map, k_map, f_phy = self.physics_encoder(thermal_seq, rgb, times=times)
             f_phy_temporal = None
 
         # Count-Guided Spatial Attention: reweights f_phy toward fruit-dense
@@ -332,11 +409,13 @@ class SyntheticModel(nn.Module):
             return seg_out
 
         seg_loss    = self.seg_criterion(seg_out, label.long())
-        pde_loss, _ = self.pde_loss(thermal_seq, alpha_map, k_map, T_amb)
-        if count_gt is not None:
-            count_gt_f   = count_gt.float().view(-1, 1)
-            count_loss   = self.count_criterion(count_out,   count_gt_f)
-            count_early_loss = self.count_criterion(count_early, count_gt_f)
+        pde_loss, _ = self.pde_loss(thermal_seq, alpha_map, k_map, T_amb, times=times)
+        # A count of -1 means "not annotated": train the count heads on the others.
+        has_count = None if count_gt is None else (count_gt.view(-1) >= 0)
+        if has_count is not None and bool(has_count.any()):
+            count_gt_f   = count_gt.float().view(-1, 1)[has_count]
+            count_loss   = self.count_criterion(count_out[has_count],   count_gt_f)
+            count_early_loss = self.count_criterion(count_early[has_count], count_gt_f)
         else:
             count_loss       = seg_out.new_zeros(())
             count_early_loss = seg_out.new_zeros(())
@@ -352,9 +431,9 @@ class SyntheticModel(nn.Module):
             with torch.no_grad():
                 if self.temporal_pcaf:
                     _, _, f_phy_k, _ = self.encoder_k.forward_temporal(
-                        thermal_seq2, rgb)
+                        thermal_seq2, rgb, times=times2)
                 else:
-                    _, _, f_phy_k = self.encoder_k(thermal_seq2, rgb)
+                    _, _, f_phy_k = self.encoder_k(thermal_seq2, rgb, times=times2)
                 k = F.adaptive_avg_pool2d(f_phy_k, 1).flatten(1)   # [B, D]
                 k = F.normalize(self.proj_k(k), dim=1)              # [B, P]
             # InfoNCE: pos = (q, k+), neg = queue
@@ -368,7 +447,7 @@ class SyntheticModel(nn.Module):
             self._moco_dequeue_enqueue(k)
         elif thermal_seq2 is not None and self.w_contrast > 0:
             # ── Original SimCLR path (legacy, B=2 regime) ───────────────────
-            _, _, f_phy2 = self.physics_encoder(thermal_seq2, rgb)
+            _, _, f_phy2 = self.physics_encoder(thermal_seq2, rgb, times=times2)
             z1 = F.adaptive_avg_pool2d(f_phy, 1).flatten(1)   # [B, D]
             z2 = F.adaptive_avg_pool2d(f_phy2, 1).flatten(1)  # [B, D]
             contrast_loss = self.contrastive_loss(z1, z2)
@@ -377,7 +456,7 @@ class SyntheticModel(nn.Module):
 
         total = (
             seg_loss
-            + 0.1  * pde_loss
+            + self.w_pde * pde_loss
             + 0.05 * count_loss
             + 0.05 * count_early_loss
             + self.w_contrast * contrast_loss
@@ -397,12 +476,34 @@ class SyntheticModel(nn.Module):
             p.requires_grad_(True)
 
     @torch.no_grad()
+    def moco_sync_momentum(self):
+        """Copy the query encoder and its projection head into the key side (MoCo v2).
+
+        Copies the complete state, parameters and buffers. The key side stays without
+        gradients. Does nothing without MoCo.
+
+        Called once at the start of Stage 2, because the key side is created as a copy
+        of the random initialisation and neither Stage 1 nor --stage2-only updates it.
+
+        BatchNorm during Stage 2: moco_update_momentum() averages parameters only. The
+        key encoder is in train mode like the rest of the model, so its key forward pass
+        normalises with the statistics of the key batch and updates its own running
+        statistics from them. After this copy they evolve separately from those of the
+        query encoder, and no forward pass of the training uses them.
+        """
+        if not self.use_moco:
+            return
+        self.encoder_k.load_state_dict(self.physics_encoder.state_dict())
+        self.proj_k.load_state_dict(self.proj_q.state_dict())
+
+    @torch.no_grad()
     def moco_update_momentum(self):
         """EMA update of momentum encoder and projection head (MoCo v2).
 
         Called once per optimiser step from the training loop.
         encoder_k ← m·encoder_k + (1−m)·physics_encoder
         proj_k    ← m·proj_k    + (1−m)·proj_q
+        Parameters only; see moco_sync_momentum() for the BatchNorm statistics.
         """
         if not self.use_moco:
             return
@@ -427,6 +528,240 @@ class SyntheticModel(nn.Module):
             self.moco_queue[:, ptr:]    = keys[:tail].T
             self.moco_queue[:, :B-tail] = keys[tail:].T
         self.moco_queue_ptr[0] = end % self.moco_queue_size
+
+
+# ===========================================================================
+# Rebuilding a model from a checkpoint
+# ===========================================================================
+
+# Entries of model_config that are not constructor arguments of SyntheticModel.
+_CONFIG_EXTRAS = ('data', 'num_frames')
+
+# Settings that may legitimately differ between training and evaluation. An
+# override that differs from the stored value is used, with a warning. For every
+# other setting such an override is an error.
+_RUNTIME_KEYS = (
+    'img_size', 'num_temporal_frames', 'num_frames', 'data', 'thermal_dt', 'thermal_dx',
+    'pde_smooth_w', 'pde_range_w', 'w_pde', 'w_contrast', 'contrastive_temp',
+    'use_moco', 'moco_queue_size', 'moco_momentum', 'moco_proj_dim',
+)
+
+# state_dict prefixes that inference does not need: loss-module buffers (fixed
+# kernels, rebuilt by the constructor) and the MoCo training machinery.
+_LOSS_PREFIXES = ('pde_loss.', 'seg_criterion.', 'count_criterion.', 'contrastive_loss.')
+_MOCO_PREFIXES = ('encoder_k.', 'proj_q.', 'proj_k.', 'moco_queue')
+
+
+def _infer_model_config(state: dict) -> dict:
+    """The constructor arguments that can be read off the weights of a checkpoint
+    written before model_config existed."""
+    cfg = {}
+    cfg['temporal_pcaf'] = any('temporal_pgca' in k for k in state)
+
+    enc = 'physics_encoder.thermal_3d.0.'
+    if enc + 'spatial_conv.weight' in state:
+        cfg['thermal_encoder'] = 'factored3d'
+        cfg['physics_hidden_dim'] = state[enc + 'spatial_conv.weight'].shape[0]
+    elif enc + 'conv.weight' in state:
+        w = state[enc + 'conv.weight']
+        if w.dim() == 5:
+            raise RuntimeError(
+                f'{enc}conv.weight has shape {tuple(w.shape)}: this checkpoint comes from a '
+                f'version whose thermal branch used full 3D convolutions. This code has no such '
+                f'encoder, so the checkpoint cannot be loaded.')
+        # per_frame reads one thermal channel, features reads the feature stack
+        cfg['thermal_encoder'] = 'per_frame' if w.shape[1] == 1 else 'features'
+        cfg['physics_hidden_dim'] = w.shape[0]
+    else:
+        raise RuntimeError(f'The checkpoint has no {enc}* weights: it does not hold a SyntheticModel.')
+
+    if 'physics_encoder.f_phy_proj.1.weight' in state:
+        cfg['physics_out_dim'] = state['physics_encoder.f_phy_proj.1.weight'].shape[0]
+    if 'backbone.stages.0.0.weight' in state:
+        cfg['backbone_type'] = 'stub'
+    if 'moco_queue' in state:
+        cfg['use_moco'] = True
+        cfg['moco_proj_dim'], cfg['moco_queue_size'] = state['moco_queue'].shape
+    return cfg
+
+
+def build_model_from_checkpoint(ckpt, **overrides):
+    """
+    Rebuild the SyntheticModel a checkpoint was saved from and load its weights.
+
+    Args:
+        ckpt:      Loaded checkpoint (dict with 'model_state', or a bare state
+                   dict), or the path of one.
+        overrides: SyntheticModel constructor arguments, 'num_frames' or 'data'.
+                   None means "not given". num_frames and num_temporal_frames are
+                   the same setting; give either.
+
+    With 'model_config' in the checkpoint, that defines the model. An override may
+    change a run-time setting (image size, number of frames, thermal_dt, loss
+    weights, MoCo), with a warning if it differs from the stored value; one that
+    contradicts any other stored setting raises ValueError.
+
+    Without 'model_config' (older files), temporal PCAF, encoder type, encoder
+    widths, the stub backbone and MoCo are inferred from the weights, and an
+    override that contradicts them raises ValueError. The rest comes from the
+    overrides: backbone_type is required for a VMamba checkpoint, and a warning
+    lists the settings that were neither inferred nor given.
+
+    Returns:
+        (model, model_config): the model on the CPU in eval mode, and the complete
+        settings used, with the keys of a stored model_config.
+
+    Raises:
+        RuntimeError if any weight is missing, unexpected or of another shape.
+        Only the buffers of the loss modules and MoCo entries are exempt.
+    """
+    if isinstance(ckpt, (str, os.PathLike)):
+        ckpt = torch.load(ckpt, map_location='cpu')
+    if not isinstance(ckpt, dict):
+        raise TypeError(f'expected a checkpoint dict or a path, got {type(ckpt).__name__}')
+    state = ckpt.get('model_state')
+    if state is None:
+        if not ckpt or not all(isinstance(v, torch.Tensor) for v in ckpt.values()):
+            raise RuntimeError(f"The checkpoint has no 'model_state' (keys: {list(ckpt)[:10]})")
+        state = ckpt
+
+    defaults = {name: par.default for name, par in
+                inspect.signature(SyntheticModel.__init__).parameters.items() if name != 'self'}
+
+    overrides = {k: v for k, v in overrides.items() if v is not None}
+    unknown = sorted(set(overrides) - set(defaults) - set(_CONFIG_EXTRAS))
+    if unknown:
+        raise TypeError(f'unknown setting(s) {unknown}; valid: '
+                        f'{sorted(set(defaults) | set(_CONFIG_EXTRAS))}')
+    if 'img_size' in overrides:
+        overrides['img_size'] = tuple(int(v) for v in overrides['img_size'])
+    n_frames = {overrides[k] for k in ('num_frames', 'num_temporal_frames') if k in overrides}
+    if len(n_frames) > 1:
+        raise ValueError('num_frames and num_temporal_frames are the same setting '
+                         f'but were given different values: {sorted(n_frames)}')
+    if n_frames:
+        overrides['num_frames'] = overrides['num_temporal_frames'] = n_frames.pop()
+
+    stored = ckpt.get('model_config') if state is not ckpt else None
+    if stored is not None:
+        known  = dict(stored)
+        source = 'its model_config'
+        bad = sorted(set(known) - set(defaults) - set(_CONFIG_EXTRAS))
+        if bad:
+            raise RuntimeError(f'model_config holds settings this version does not know: {bad}')
+        if 'img_size' in known:
+            known['img_size'] = tuple(known['img_size'])
+    else:
+        known  = _infer_model_config(state)
+        source = 'its weights'
+
+    conflicts = [f'{k}: checkpoint {known[k]!r}, requested {v!r}'
+                 for k, v in overrides.items()
+                 if k in known and k not in _RUNTIME_KEYS and known[k] != v]
+    if conflicts:
+        raise ValueError(f'The requested settings contradict the checkpoint ({source}): '
+                         + '; '.join(conflicts))
+    changed = [f'{k}: {known[k]!r} -> {v!r}' for k, v in overrides.items()
+               if k in known and k in _RUNTIME_KEYS and known[k] != v]
+    if changed:
+        warnings.warn('build_model_from_checkpoint: using settings other than those stored in '
+                      'the checkpoint: ' + '; '.join(changed), stacklevel=2)
+
+    config = {**defaults, 'data': None, 'num_frames': None, **known, **overrides}
+    if config['num_frames'] is None:
+        config['num_frames'] = config['num_temporal_frames']
+    if stored is None:
+        if 'backbone_type' not in known and 'backbone_type' not in overrides:
+            raise ValueError("The checkpoint has no model_config and its backbone is not the stub: "
+                             "pass backbone_type='vmamba_tiny' or 'vmamba_small'")
+        # Only settings that change what the model computes at inference
+        assumed = [f'{k}={config[k]!r}' for k in
+                   ('img_size', 'num_temporal_frames', 'thermal_dt', 'ablate_alpha', 'ablate_k')
+                   if k not in known and k not in overrides]
+        if assumed:
+            warnings.warn('build_model_from_checkpoint: the checkpoint has no model_config; '
+                          'assuming ' + ', '.join(assumed), stacklevel=2)
+
+    model = SyntheticModel(**{k: v for k, v in config.items() if k not in _CONFIG_EXTRAS})
+
+    model_sd = model.state_dict()
+    exempt   = _LOSS_PREFIXES + _MOCO_PREFIXES
+    required = {k for k in model_sd if not k.startswith(exempt)}
+    given    = {k for k in state if not k.startswith(exempt)}
+    problems = [f'missing from the checkpoint: {k}' for k in sorted(required - given)]
+    problems += [f'not in the model: {k}' for k in sorted(given - required)]
+    problems += [f'shape of {k}: checkpoint {tuple(state[k].shape)}, model {tuple(model_sd[k].shape)}'
+                 for k in sorted(required & given) if state[k].shape != model_sd[k].shape]
+    if problems:
+        shown = problems[:20] + ([f'... and {len(problems) - 20} more'] if len(problems) > 20 else [])
+        raise RuntimeError(
+            f'The checkpoint does not match the model built from {source} and the given settings '
+            f'({len(problems)} problem(s)):\n  ' + '\n  '.join(shown))
+    load = {k: state[k] for k in given}
+    # MoCo entries are restored where they fit; they are not needed for inference.
+    load.update({k: v for k, v in state.items() if k.startswith(_MOCO_PREFIXES)
+                 and k in model_sd and v.shape == model_sd[k].shape})
+    model.load_state_dict(load, strict=False)   # completeness was checked above
+    return model.eval(), config
+
+
+def _warn_other_thermal_settings(model, ckpt: dict, log):
+    """
+    Warn when the checkpoint was trained with another frame spacing or thermal encoder
+    than the model uses.
+
+    The settings are read from model_config (tools/train_synthetic.py) or args
+    (tools/pretrain_physics_unlabeled.py). Older files hold neither; nothing is said then.
+    """
+    stored = ckpt.get('model_config') or ckpt.get('args') or {}
+    for key, effect in (
+            ('thermal_dt', 'samples without a Times/ file had another time scale there'),
+            ('thermal_encoder', 'the weights belong to another thermal branch')):
+        if key in stored and stored[key] != model.model_config[key]:
+            log.info(f'    WARNING: the checkpoint was trained with --{key.replace("_", "-")} {stored[key]}, '
+                     f'this run uses {model.model_config[key]}: {effect}.')
+
+
+def _load_pretrained(model, ckpt: dict, log, allow_partial: bool):
+    """
+    Start Stage 2 from the weights in ckpt['model_state'].
+
+    Tensors whose shape differs from the model's are skipped and listed. Every
+    physics_encoder tensor of the model has to be loaded, otherwise RuntimeError
+    is raised unless allow_partial is set: a partly loaded encoder would run
+    without any visible sign that its other layers are random.
+
+    A stored thermal_dt or thermal_encoder that differs from the model's gives a warning.
+    """
+    if not isinstance(ckpt, dict) or 'model_state' not in ckpt:
+        raise RuntimeError("--stage2-only: the checkpoint has no 'model_state' entry")
+    _warn_other_thermal_settings(model, ckpt, log)
+    state    = ckpt['model_state']
+    model_sd = model.state_dict()
+    skipped  = [k for k in state if k in model_sd and state[k].shape != model_sd[k].shape]
+    missing, unexpected = model.load_state_dict(
+        {k: v for k, v in state.items() if k not in skipped}, strict=False)
+
+    enc_all  = [k for k in model_sd if k.startswith('physics_encoder.')]
+    not_loaded = [k for k in enc_all if k in missing]          # includes skipped ones
+    absent   = [k for k in not_loaded if k not in skipped]
+
+    log.info(f'    physics_encoder: {len(enc_all) - len(not_loaded)} of {len(enc_all)} tensors loaded')
+    log.info(f'    Whole model: missing={len(missing)}, unexpected={len(unexpected)}, '
+             f'skipped for shape={len(skipped)}  (missing tensors keep their initialisation)')
+    for k in skipped:
+        log.info(f'      skipped {k}: checkpoint {tuple(state[k].shape)}, '
+                 f'model {tuple(model_sd[k].shape)}')
+    for k in absent:
+        log.info(f'      not in checkpoint: {k}')
+    if not_loaded:
+        msg = (f'{len(not_loaded)} of {len(enc_all)} physics_encoder tensors were not loaded '
+               f'({len(not_loaded) - len(absent)} with another shape, {len(absent)} absent from the '
+               f'checkpoint), so they are random. The checkpoint probably comes from another '
+               f'--thermal-encoder or an older encoder version.')
+        if not allow_partial:
+            raise RuntimeError(msg + ' Pass --allow-partial-pretrain to train anyway.')
+        log.info(f'    WARNING: {msg} Continuing because of --allow-partial-pretrain.')
 
 
 # ===========================================================================
@@ -513,7 +848,9 @@ def train_stage1(model, loader, optimizer, device, epoch, num_epochs, log):
         T_amb     = batch['T_amb'].to(device, non_blocking=True)       # [B]
         T_amb     = T_amb.view(-1, 1, 1, 1)                            # [B,1,1,1]
 
-        pde_loss, _ = model.forward_physics_pretrain(rgb, therm, T_amb)
+        times     = batch['times'].to(device, non_blocking=True)       # [B,T]
+
+        pde_loss, _ = model.forward_physics_pretrain(rgb, therm, T_amb, times=times)
 
         optimizer.zero_grad()
         pde_loss.backward()
@@ -548,18 +885,20 @@ def train_stage2(model, loader, optimizer, device, epoch, num_epochs, log, scale
         therm    = batch['thermal_seq'].to(device, non_blocking=True)
         label    = batch['label'].to(device, non_blocking=True)
         T_amb    = batch['T_amb'].to(device, non_blocking=True).view(-1, 1, 1, 1)
+        times    = batch['times'].to(device, non_blocking=True)
         count_gt = batch.get('count_gt')
         if count_gt is not None:
             count_gt = count_gt.to(device, non_blocking=True)
 
         # Generate augmented second thermal view for contrastive loss
-        therm2 = _augment_thermal_view(therm) if use_contrast else None
+        therm2, times2 = _augment_thermal_view(therm, times) if use_contrast else (None, None)
 
         optimizer.zero_grad()
         if scaler is not None:
             with autocast():
                 loss, losses = model(rgb, therm, label=label, count_gt=count_gt,
-                                     T_amb=T_amb, thermal_seq2=therm2)
+                                     T_amb=T_amb, thermal_seq2=therm2,
+                                     times=times, times2=times2)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -567,7 +906,8 @@ def train_stage2(model, loader, optimizer, device, epoch, num_epochs, log, scale
             scaler.update()
         else:
             loss, losses = model(rgb, therm, label=label, count_gt=count_gt,
-                                 T_amb=T_amb, thermal_seq2=therm2)
+                                 T_amb=T_amb, thermal_seq2=therm2,
+                                 times=times, times2=times2)
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
@@ -603,9 +943,11 @@ def train_stage2(model, loader, optimizer, device, epoch, num_epochs, log, scale
 
 @torch.no_grad()
 def validate(model, val_dataset, device, num_classes, log, tta=False, tta_scales=None,
-             val_hw=None):
+             val_hw=None, split_name='Val', return_per_class=False):
     """
-    Evaluate on val_dataset.
+    Evaluate on val_dataset and log mIoU and per-class IoU under split_name.
+
+    Returns mIoU, or (mIoU, [IoU per class]) if return_per_class is set.
 
     Multi-scale TTA:
       For each scale s in tta_scales the input is resized to (H*s, W*s), the
@@ -623,6 +965,7 @@ def validate(model, val_dataset, device, num_classes, log, tta=False, tta_scales
     for sample in val_dataset:
         rgb   = sample['data'].unsqueeze(0).to(device)      # [1, 3, H, W]
         therm = sample['thermal_seq'].unsqueeze(0).to(device)
+        times = sample['times'].unsqueeze(0).to(device)     # [1, T]
         lbl   = sample['label'].numpy()
         lH, lW = lbl.shape
 
@@ -646,13 +989,12 @@ def validate(model, val_dataset, device, num_classes, log, tta=False, tta_scales
 
             # --- original orientation ---------------------------------------
             # Disable cuDNN benchmark during single-sample validation.
-            # PhysicsEncoder.forward() always calls forward_temporal(), which
-            # runs 3D convolutions on [1, C, T, H, W].  At batch=1 (different
-            # from the batch=B used during training) cuDNN benchmarks a new
+            # PhysicsEncoder convolves full-resolution features of every frame.
+            # At batch=1 (different from the batch=B used during training) cuDNN benchmarks a new
             # algorithm and may request a >4 GiB workspace.  Disabling
             # benchmark here forces a deterministic, memory-efficient path.
             with torch.backends.cudnn.flags(benchmark=False):
-                seg_out = model(rgb_s, therm_s)
+                seg_out = model(rgb_s, therm_s, times=times)
             if seg_out.shape[-2:] != (lH, lW):
                 seg_out = F.interpolate(seg_out, size=(lH, lW), mode='bilinear', align_corners=False)
             logit_sum = seg_out if logit_sum is None else logit_sum + seg_out
@@ -662,7 +1004,7 @@ def validate(model, val_dataset, device, num_classes, log, tta=False, tta_scales
                 rgb_f   = torch.flip(rgb_s,   dims=[-1])
                 therm_f = torch.flip(therm_s, dims=[-1])
                 with torch.backends.cudnn.flags(benchmark=False):
-                    seg_f = model(rgb_f, therm_f)
+                    seg_f = model(rgb_f, therm_f, times=times)
                 seg_f   = torch.flip(seg_f, dims=[-1])
                 if seg_f.shape[-2:] != (lH, lW):
                     seg_f = F.interpolate(seg_f, size=(lH, lW), mode='bilinear', align_corners=False)
@@ -678,8 +1020,8 @@ def validate(model, val_dataset, device, num_classes, log, tta=False, tta_scales
     cls_names = ['bg', 'fruit'] if num_classes == 2 else [f'c{i}' for i in range(num_classes)]
     parts = '  '.join(f'IoU_{cls_names[i]}={per_cls[i]:.4f}' for i in range(num_classes)
                        if not np.isnan(per_cls[i]))
-    log.info(f'      Val  mIoU = {miou:.4f}  ({parts})')
-    return miou
+    log.info(f'      {split_name:<4} mIoU = {miou:.4f}  ({parts})')
+    return (miou, per_cls) if return_per_class else miou
 
 
 # ===========================================================================
@@ -691,7 +1033,7 @@ def main():
     parser.add_argument('--data-dir',       default='datasets/HiddenFruits_SynTrain',
                         help='Path to synthetic dataset root')
     parser.add_argument('--backbone',       default='stub',
-                        choices=['stub', 'vmamba_tiny', 'vmamba_small', 'vmamba_base'],
+                        choices=['stub', 'vmamba_tiny', 'vmamba_small'],
                         help='Visual backbone (stub=lightweight CNN, vmamba_*=VMamba)')
     parser.add_argument('--stage1-epochs',  type=int, default=20)
     parser.add_argument('--stage2-epochs',  type=int, default=30)
@@ -732,6 +1074,10 @@ def main():
                              'many negatives even at batch_size=2.')
     parser.add_argument('--moco-queue-size', type=int, default=256,
                         help='Number of negative keys in the MoCo queue (default: 256)')
+    parser.add_argument('--moco-legacy-init', action='store_true',
+                        help='With --use-moco: reproduce earlier runs, in which the momentum '
+                             'encoder kept its random initialisation at the start of Stage 2 '
+                             '(default: it is copied from the query encoder there)')
     parser.add_argument('--ablate-alpha', action='store_true',
                         help='Ablation: replace learned alpha_map with constant alpha_min')
     parser.add_argument('--ablate-k',     action='store_true',
@@ -740,7 +1086,34 @@ def main():
                         help='Override train split file (default: <data-dir>/train.txt)')
     parser.add_argument('--test-file',    default=None,
                         help='Override test split file (default: <data-dir>/test.txt)')
+    parser.add_argument('--val-file',     default=None,
+                        help='Validation split file that selects best.pth (default: '
+                             '<data-dir>/val.txt if it exists; otherwise the test split '
+                             'selects the checkpoint and a warning is logged)')
+    parser.add_argument('--w-pde',        type=float, default=0.1,
+                        help='Weight of the PDE residual loss in Stage 2 (default: 0.1)')
+    parser.add_argument('--thermal-dt',   type=float, default=0.1,
+                        help='Seconds between stored thermal frames, for samples without a '
+                             'Times/<sample>.npy file (default: 0.1)')
+    parser.add_argument('--thermal-encoder', default='per_frame', choices=THERMAL_ENCODERS,
+                        help='Thermal branch: per_frame (default; ignores frame order), '
+                             'factored3d (convolutions over time) or features (per-pixel '
+                             'slope, curvature, decay rate etc. from the frame times)')
+    parser.add_argument('--time-mode',    default='none', choices=TIME_MODES,
+                        help='Control: change the frames of every split after loading, '
+                             'leaving their time stamps as they are')
+    parser.add_argument('--fix-gamma0',   action='store_true',
+                        help='Keep the count-guided gate scalar at zero (gate = identity)')
+    parser.add_argument('--allow-partial-pretrain', action='store_true',
+                        help='With --stage2-only: continue even if some physics_encoder '
+                             'tensors are not loaded from the checkpoint')
     args = parser.parse_args()
+    if args.temporal_pcaf and args.thermal_encoder == 'features':
+        parser.error('--temporal-pcaf needs per-frame features, which '
+                     '--thermal-encoder features does not produce')
+    if not args.thermal_dt > 0:
+        parser.error('--thermal-dt must be positive')
+    data_dir_arg = args.data_dir      # as given, for model_config
 
     # Parse TTA scale list
     tta_scales = [float(s.strip()) for s in args.tta_scales.split(',')]
@@ -754,6 +1127,13 @@ def main():
         args.train_file = os.path.join(_ROOT, args.train_file)
     if args.test_file and not os.path.isabs(args.test_file):
         args.test_file = os.path.join(_ROOT, args.test_file)
+    if args.val_file and not os.path.isabs(args.val_file):
+        args.val_file = os.path.join(_ROOT, args.val_file)
+    if args.val_file and not os.path.isfile(args.val_file):
+        parser.error(f'--val-file {args.val_file} does not exist')
+    if args.val_file is None:
+        _default_val = os.path.join(args.data_dir, 'val.txt')
+        args.val_file = _default_val if os.path.isfile(_default_val) else None
 
     # ------------------------------------------------------------------
     # Device & reproducibility
@@ -763,8 +1143,8 @@ def main():
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     if torch.cuda.is_available():
         torch.cuda.manual_seed(args.seed)
-        # Disable cuDNN benchmark globally.  PhysicsEncoder.forward_temporal()
-        # runs Conv3d on [B, C, T, H, W] and Conv2d on the collapsed output;
+        # Disable cuDNN benchmark globally.  PhysicsEncoder convolves
+        # full-resolution features of every frame;
         # with benchmark=True, cuDNN selects an algorithm that may request
         # >4 GiB workspace for both training and validation, causing OOM on
         # 8 GiB GPUs even at batch=2.
@@ -814,11 +1194,26 @@ def main():
     train_dataset = ThermalSequenceDataset(
         setting=setting, split_name='train',
         preprocess=train_pre, num_frames=args.num_frames,
+        frame_interval=args.thermal_dt, time_mode=args.time_mode,
     )
-    val_dataset = ThermalSequenceDataset(
-        setting=setting, split_name='val',
-        preprocess=val_pre, num_frames=args.num_frames,
-    )
+
+    def _eval_dataset(source):
+        return ThermalSequenceDataset(
+            setting={**setting, 'eval_source': source}, split_name='val',
+            preprocess=val_pre, num_frames=args.num_frames,
+            frame_interval=args.thermal_dt, time_mode=args.time_mode,
+        )
+
+    # val_dataset selects best.pth. test_dataset is scored once at the end, or is
+    # None when there is no validation split and the test split does the selecting.
+    if args.val_file:
+        val_dataset  = _eval_dataset(args.val_file)
+        test_dataset = _eval_dataset(setting['eval_source'])
+        if len(val_dataset) == 0:
+            raise ValueError(f'Validation split {args.val_file} is empty')
+    else:
+        val_dataset  = _eval_dataset(setting['eval_source'])
+        test_dataset = None
 
     s2_bs = args.stage2_batch_size if args.stage2_batch_size is not None else args.batch_size
 
@@ -844,12 +1239,33 @@ def main():
     log.info(f'  Device:       {device}')
     log.info(f'  Backbone:     {args.backbone}')
     log.info(f'  Data dir:     {args.data_dir}')
-    log.info(f'  Train samples:{len(train_dataset)}  Val samples:{len(val_dataset)}')
+    log.info(f'  Train samples:{len(train_dataset)}  Val samples:{len(val_dataset)}'
+             + (f'  Test samples:{len(test_dataset)}' if test_dataset is not None else ''))
+    if test_dataset is None:
+        log.info(f'  WARNING: no validation split ({os.path.join(args.data_dir, "val.txt")} not '
+                 f'found, --val-file not given): the test split selects best.pth, so its score is '
+                 f'optimistically biased.')
+    else:
+        log.info(f'  Selection:    best.pth by mIoU on {args.val_file}; test split scored once at the end')
+        for _name, _other in (('train', train_dataset), ('test', test_dataset)):
+            _shared = len(set(val_dataset.file_names) & set(_other.file_names))
+            if _shared:
+                log.info(f'  WARNING: {_shared} validation sample(s) are also in the {_name} split.')
     log.info(f'  Batch size:   {args.batch_size} (S1) / {s2_bs} (S2)  '
              f'Iters/epoch: {len(train_loader)}')
     log.info(f'  Stage 1:      {args.stage1_epochs} epochs  (PDE pretraining)')
     log.info(f'  Stage 2:      {args.stage2_epochs} epochs  (joint fine-tuning)')
     log.info(f'  CG-Attn:      enabled  (γ=0 init, w_count_early=0.05)')
+    log.info(f'  Thermal:      encoder={args.thermal_encoder}  dt={args.thermal_dt}s (without Times/)  '
+             f'w_pde={args.w_pde}')
+    if not os.path.isdir(train_dataset.times_root):
+        log.info(f'  NOTE: the dataset has no Times/ folder: frames are assumed {args.thermal_dt} s '
+                 f'apart (--thermal-dt). Data with another real spacing needs that flag '
+                 f'(low-contrast scenes and FLIR sequences: about 0.5 s).')
+    if args.time_mode != 'none':
+        log.info(f'  [CONTROL]     time_mode={args.time_mode} on all splits')
+    if args.fix_gamma0:
+        log.info('  [CONTROL]     gate scalar gamma fixed at 0')
     if args.w_contrast > 0:
         if args.use_moco:
             _cl_tag = f'  (MoCo v2: K={args.moco_queue_size} queue  w={args.w_contrast})'
@@ -858,6 +1274,12 @@ def main():
     else:
         _cl_tag = '  (disabled)'
     log.info(f'  Contrast:     w_contrast={args.w_contrast}{_cl_tag}')
+    if args.use_moco and args.moco_legacy_init and not args.stage1_only \
+            and (args.stage2_only or args.stage1_epochs > 0):
+        log.info('  WARNING (--moco-legacy-init): the momentum encoder of --use-moco is copied from the '
+                 'randomly initialised physics encoder and not re-synchronised with the weights of '
+                 'Stage 1 or --stage2-only: it starts Stage 2 from the random initialisation (or from '
+                 'the momentum encoder in the --stage2-only checkpoint, if that holds one).')
     if args.ablate_alpha or args.ablate_k:
         flags = []
         if args.ablate_alpha: flags.append('alpha=const(alpha_min)')
@@ -886,7 +1308,16 @@ def main():
         moco_queue_size=args.moco_queue_size,
         ablate_alpha=args.ablate_alpha,
         ablate_k=args.ablate_k,
+        thermal_dt=args.thermal_dt,
+        thermal_encoder=args.thermal_encoder,
+        w_pde=args.w_pde,
     ).to(device)
+    # Stored in every checkpoint; read by build_model_from_checkpoint()
+    ckpt_meta = {
+        'model_config': {**model.model_config, 'data': data_dir_arg, 'num_frames': args.num_frames},
+        'time_mode':    args.time_mode,
+        'moco_legacy_init': args.moco_legacy_init,
+    }
     log.info(f'  Model built in {time.time()-_t0:.1f}s')
 
     total_params = sum(p.numel() for p in model.parameters()) / 1e6
@@ -899,20 +1330,9 @@ def main():
     if args.stage2_only:
         log.info(f'--- Skipping Stage 1: loading weights from {args.stage2_only} ---')
         ckpt = torch.load(args.stage2_only, map_location=device)
-        # strict=False: the pretrain checkpoint contains only physics_encoder.*
-        # keys.  All other components (backbone, pcaf, decoder) retain their
-        # current initialisation (VMamba keeps its ImageNet-pretrained weights).
-        # Also drop any checkpoint keys whose shape doesn't match the model
-        # (e.g. Conv3d weights when the model now uses Conv2d in Conv3dBlock).
-        model_sd = model.state_dict()
-        ckpt_sd = {k: v for k, v in ckpt['model_state'].items()
-                   if k not in model_sd or v.shape == model_sd[k].shape}
-        missing, unexpected = model.load_state_dict(ckpt_sd, strict=False)
-        log.info(f'    physics_encoder weights loaded  '
-                 f'(missing={len(missing)}, unexpected={len(unexpected)})')
-        if missing:
-            log.info(f'    Missing (not in ckpt, kept random/pretrained): '
-                     f'{missing[:3]}{"…" if len(missing) > 3 else ""}')
+        # A pretraining checkpoint holds only physics_encoder.* tensors; the other
+        # modules keep their initialisation.
+        _load_pretrained(model, ckpt, log, args.allow_partial_pretrain)
         log.info('    Weights loaded.\n')
     else:
         log.info('--- Stage 1: Physics Pre-Training ---')
@@ -942,6 +1362,7 @@ def main():
                     'stage': 1,
                     'model_state': model.state_dict(),
                     'opt_state':   opt_s1.state_dict(),
+                    **ckpt_meta,
                 }, ckpt_path)
                 log.info(f'      Saved checkpoint → {ckpt_path}')
 
@@ -958,9 +1379,22 @@ def main():
     # ------------------------------------------------------------------
     # Stage 2: Joint fine-tuning
     # ------------------------------------------------------------------
+    if args.fix_gamma0:
+        # After loading, so that a gate value in a --stage2-only checkpoint is reset too
+        with torch.no_grad():
+            model.count_guided_attn.gamma.zero_()
+        model.count_guided_attn.gamma.requires_grad_(False)
+
     best_miou = 0.0
+    best_obj_iou = float('nan')
     best_epoch = 0
+    best_path  = os.path.join(ckpt_dir, 'best.pth')
     log.info('--- Stage 2: Joint Fine-Tuning ---')
+    if args.use_moco and not args.moco_legacy_init:
+        # Also when --stage2-only loaded a momentum encoder: this is a new Stage 2, not the
+        # continuation of the one that wrote the checkpoint.
+        model.moco_sync_momentum()
+        log.info('    MoCo: momentum encoder and projection head copied from the query side')
     _s2_param_groups = [
         {'params': model.physics_encoder.parameters(),    'lr': args.lr},
         {'params': model.count_guided_attn.parameters(),  'lr': args.lr},
@@ -1002,20 +1436,26 @@ def main():
             if torch.cuda.is_available():
                 torch.cuda.synchronize()   # surface any async CUDA error from training
                 torch.cuda.empty_cache()  # prevent fragmentation OOM during val forward
-            miou = validate(model, val_dataset, device, 2, log, tta=args.tta, tta_scales=tta_scales,
-                            val_hw=(args.img_h, args.img_w))
+            miou, per_cls = validate(
+                model, val_dataset, device, 2, log, tta=args.tta, tta_scales=tta_scales,
+                val_hw=(args.img_h, args.img_w), return_per_class=True)
+            obj_iou = float(per_cls[1])
             if tb:
                 tb.add_scalar('val/mIoU', miou, global_epoch)
+                tb.add_scalar('val/object_IoU', obj_iou, global_epoch)
             if miou > best_miou:
-                best_miou  = miou
-                best_epoch = global_epoch
-                best_path  = os.path.join(ckpt_dir, 'best.pth')
+                best_miou    = miou
+                best_obj_iou = obj_iou
+                best_epoch   = global_epoch
                 torch.save({
                     'epoch': global_epoch,
                     'miou':  best_miou,
+                    'object_iou': best_obj_iou,
                     'model_state': model.state_dict(),
+                    **ckpt_meta,
                 }, best_path)
-                log.info(f'      *** New best mIoU={best_miou:.4f}  saved → {best_path}')
+                log.info(f'      *** New best mIoU={best_miou:.4f}  saved → {best_path}'
+                         f'  (IoU_fruit={best_obj_iou:.4f})')
 
         # Periodic checkpoint
         if epoch % args.ckpt_every == 0 or epoch == args.stage2_epochs:
@@ -1027,8 +1467,27 @@ def main():
                 'opt_state':   opt_s2.state_dict(),
                 'best_miou':   best_miou,
                 'best_epoch':  best_epoch,
+                **ckpt_meta,
             }, ckpt_path)
             log.info(f'      Saved checkpoint → {ckpt_path}')
+
+    # ------------------------------------------------------------------
+    # Test score of the selected checkpoint (only with a validation split)
+    # ------------------------------------------------------------------
+    test_scores = None
+    if test_dataset is not None:
+        if best_epoch == 0:
+            log.info('  WARNING: no checkpoint was selected on the validation split, '
+                     'so the test split was not scored.')
+        else:
+            log.info(f'--- Test split, checkpoint of global epoch {best_epoch} ---')
+            model.load_state_dict(torch.load(best_path, map_location=device)['model_state'])
+            test_scores = validate(
+                model, test_dataset, device, 2, log, tta=args.tta, tta_scales=tta_scales,
+                val_hw=(args.img_h, args.img_w), split_name='Test', return_per_class=True)
+            if tb:
+                tb.add_scalar('test/mIoU', test_scores[0], best_epoch)
+                tb.add_scalar('test/object_IoU', test_scores[1][1], best_epoch)
 
     # ------------------------------------------------------------------
     # Final summary
@@ -1038,7 +1497,10 @@ def main():
     log.info('=' * 65)
     log.info('  Training complete')
     log.info(f'  Total epochs:  {total_epochs} (S1={args.stage1_epochs}, S2={args.stage2_epochs})')
-    log.info(f'  Best mIoU:     {best_miou:.4f}  @ global epoch {best_epoch}')
+    log.info(f'  Best mIoU:     {best_miou:.4f}  @ global epoch {best_epoch}  '
+             f'(IoU_fruit={best_obj_iou:.4f}, {"validation" if test_dataset is not None else "test"} split)')
+    if test_scores is not None:
+        log.info(f'  Test mIoU:     {test_scores[0]:.4f}  (IoU_fruit={test_scores[1][1]:.4f})')
     log.info(f'  Logs saved to: {log_dir}')
     log.info('=' * 65)
 

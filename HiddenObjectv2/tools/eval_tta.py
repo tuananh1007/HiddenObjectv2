@@ -5,6 +5,10 @@ Loads any trained checkpoint and evaluates mIoU with different TTA settings,
 making it easy to compare single-scale flip-only TTA vs multi-scale TTA without
 re-training.
 
+The model runs with its count-guided gate, as it was trained. Earlier versions of this
+tool used a private copy of the model without the gate, so for a checkpoint whose gate
+scalar is not zero (see tools/inspect_checkpoint.py) the scores differ slightly from theirs.
+
 Usage (from Code/HiddenObjectv2/):
   # Baseline — no TTA
   python tools/eval_tta.py \\
@@ -29,7 +33,6 @@ import argparse
 import time
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
 
@@ -40,79 +43,10 @@ _HERE  = os.path.dirname(os.path.abspath(__file__))
 _ROOT  = os.path.dirname(_HERE)
 sys.path.insert(0, _ROOT)
 
-from models.encoders.physics_encoder import PhysicsEncoder
-from models.fusion.pcaf              import MultiScalePCAF
-from models.decoders.physics_decoder import PhysicsDecoder
 from dataloader.thermal_sequence_dataset import (
     ThermalSequenceDataset, ThermalSequenceValPre,
 )
-
-
-# ---------------------------------------------------------------------------
-# Backbone helpers
-# ---------------------------------------------------------------------------
-
-class StubBackbone(nn.Module):
-    CHANNELS = (64, 128, 256, 512)
-
-    def __init__(self):
-        super().__init__()
-        in_ch, stages = 6, []
-        for out_ch in self.CHANNELS:
-            stages.append(nn.Sequential(
-                nn.Conv2d(in_ch, out_ch, 3, stride=2, padding=1),
-                nn.BatchNorm2d(out_ch), nn.SiLU(inplace=True),
-            ))
-            in_ch = out_ch
-        self.stages = nn.ModuleList(stages)
-
-    def forward(self, rgb, modal_x):
-        if modal_x.shape[1] == 1:
-            modal_x = modal_x.expand(-1, 3, -1, -1)
-        x = torch.cat([rgb, modal_x], dim=1)
-        feats = []
-        for s in self.stages:
-            x = s(x); feats.append(x)
-        return feats
-
-
-def _build_vmamba(backbone_name: str, pretrained=None):
-    """Build a VMamba backbone.  Returns (backbone, channels)."""
-    from models.encoders.dual_vmamba import vssm_tiny, vssm_small, vssm_base
-    if backbone_name == 'vmamba_tiny':
-        return vssm_tiny(pretrained=pretrained), [96, 192, 384, 768]
-    elif backbone_name == 'vmamba_small':
-        return vssm_small(pretrained=pretrained), [96, 192, 384, 768]
-    else:
-        raise ValueError(f"Unknown backbone: {backbone_name}")
-
-
-class FullModel(nn.Module):
-    def __init__(self, backbone_type, img_size, num_frames=4):
-        super().__init__()
-        self.physics_encoder = PhysicsEncoder(
-            hidden_dim=64, out_dim=64, num_temporal_frames=num_frames)
-        if backbone_type == 'stub':
-            self.backbone = StubBackbone()
-            vis_ch = list(StubBackbone.CHANNELS)
-        else:
-            self.backbone, vis_ch = _build_vmamba(backbone_type)
-        self.pcaf = MultiScalePCAF(
-            physics_dim=64, vision_dims=list(reversed(vis_ch)),
-            fused_dims=[128] * 4, num_heads=4,
-        )
-        self.decoder = PhysicsDecoder(
-            in_channels_list=[128] * 4, phy_dim=64,
-            num_classes=2, decoder_dim=128, img_size=img_size,
-        )
-
-    def forward(self, rgb, therm):
-        _, _, f_phy = self.physics_encoder(therm, rgb)
-        t_frame = therm.mean(1, keepdim=True).expand(-1, 3, -1, -1)
-        vis = self.backbone(rgb, t_frame)
-        fused = self.pcaf(f_phy, list(reversed(vis)))
-        seg_out, _, _, _ = self.decoder(fused, f_phy)
-        return seg_out
+from tools.inspect_checkpoint import load_model_for_eval
 
 
 # ---------------------------------------------------------------------------
@@ -155,6 +89,7 @@ def evaluate(model, val_dataset, device, tta=False, tta_scales=None):
     for sample in val_dataset:
         rgb   = sample['data'].unsqueeze(0).to(device)
         therm = sample['thermal_seq'].unsqueeze(0).to(device)
+        times = sample['times'].unsqueeze(0).to(device)
         lbl   = sample['label'].numpy()
         lH, lW = lbl.shape
 
@@ -169,13 +104,13 @@ def evaluate(model, val_dataset, device, tta=False, tta_scales=None):
             else:
                 rgb_s, therm_s = rgb, therm
 
-            seg = model(rgb_s, therm_s)
+            seg = model(rgb_s, therm_s, times=times)
             if seg.shape[-2:] != (lH, lW):
                 seg = F.interpolate(seg, size=(lH, lW), mode='bilinear', align_corners=False)
             logit_sum = seg if logit_sum is None else logit_sum + seg
 
             if tta:
-                seg_f = model(torch.flip(rgb_s, [-1]), torch.flip(therm_s, [-1]))
+                seg_f = model(torch.flip(rgb_s, [-1]), torch.flip(therm_s, [-1]), times=times)
                 seg_f = torch.flip(seg_f, [-1])
                 if seg_f.shape[-2:] != (lH, lW):
                     seg_f = F.interpolate(seg_f, size=(lH, lW), mode='bilinear', align_corners=False)
@@ -219,6 +154,13 @@ def main():
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f'Device: {device}')
 
+    # Model
+    print(f'Loading model ({args.backbone}) from {args.checkpoint} ...')
+    model, cfg = load_model_for_eval(
+        args.checkpoint, device, passes_times=True, num_classes=2, backbone_type=args.backbone,
+        num_frames=args.num_frames, img_size=(args.img_h, args.img_w))
+    print('Checkpoint loaded.')
+
     # Dataset
     setting = {
         'rgb_root':       os.path.join(args.data_dir, 'RGB'),
@@ -238,22 +180,9 @@ def main():
     pre  = ThermalSequenceValPre(mean=mean, std=std)
     val_ds = ThermalSequenceDataset(
         setting=setting, split_name='val',
-        preprocess=pre, num_frames=args.num_frames,
+        preprocess=pre, num_frames=args.num_frames, frame_interval=cfg['thermal_dt'],
     )
-    print(f'Val samples: {len(val_ds)}')
-
-    # Model
-    print(f'Loading model ({args.backbone}) from {args.checkpoint} ...')
-    model = FullModel(
-        backbone_type=args.backbone,
-        img_size=(args.img_h, args.img_w),
-        num_frames=args.num_frames,
-    ).to(device)
-    ckpt = torch.load(args.checkpoint, map_location=device)
-    key  = 'model_state' if 'model_state' in ckpt else 'state_dict'
-    model.load_state_dict(ckpt[key], strict=False)
-    model.eval()
-    print('Checkpoint loaded.\n')
+    print(f'Val samples: {len(val_ds)}\n')
 
     if args.sweep:
         # ---------------------------------------------------------------

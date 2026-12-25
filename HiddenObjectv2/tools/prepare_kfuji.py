@@ -21,13 +21,22 @@ Output directory structure (matches ThermalSequenceDataset):
     Label/        <name>.png       binary mask (1=fruit, 0=background)
     Counts/       <name>.txt       number of apples
     train.txt
-    test.txt      (combines original val + test)
+    val.txt       only with --val-split: the original validation list
+    test.txt      the original test list; without --val-split, original val + test
 
 Thermal sequence simulation:
-  KFuji has one static Kinect IR frame per scene (in _DS.mat).
-  We simulate T heat-diffusion frames:
-    t=0  baseline IR (mapped to ~18–35 °C)
-    t>0  baseline + decaying Gaussian heat plume on fruit regions + noise
+  The thermal frames are NOT measured. They are simulated FROM THE LABEL MASK, so the
+  label is part of the input and a score on this data does not measure the detection
+  of hidden fruit. KFuji has one static Kinect IR frame per scene (in _DS.mat); it is
+  an active near-infrared intensity image, not a temperature. Every frame t is
+    baseline (the IR frame mapped to 18–35 °C, the same in all frames)
+    + 8 °C * exp(-0.5 t) * the fruit mask blurred with sigma = 2 + 3 t pixels
+    + noise (0.3 °C)
+  The first frame minus the last therefore cancels the scene and leaves the blurred
+  mask. The sequence does not follow the heat equation of the physics loss and has no
+  physical frame interval, so no Times/ folder is written.
+  If a sample's IR channel cannot be read, the RGB green channel replaces it. The tool
+  counts these samples; --strict-ir stops at the first one instead.
 
 Usage:
   python tools/prepare_kfuji.py \\
@@ -111,14 +120,16 @@ def parse_xml(xml_path: str):
 
 
 # ---------------------------------------------------------------------------
-# IR loading from _DS.mat (optional — falls back to RGB green channel)
+# IR loading from _DS.mat (the caller falls back to the RGB green channel)
 # ---------------------------------------------------------------------------
 
 def load_ir_from_mat(mat_path: str):
     """
     Load IR channel from Kinect _DS.mat file.
-    Returns float32 [H, W] array or None on failure.
+    Returns (float32 [H, W] array, None), or (None, reason) if it cannot be read.
     """
+    if not os.path.exists(mat_path):
+        return None, '_DS.mat file not found'
     try:
         import scipy.io as sio
         mat = sio.loadmat(mat_path)
@@ -128,10 +139,11 @@ def load_ir_from_mat(mat_path: str):
                 arr = mat[key].astype(np.float32)
                 if arr.ndim == 3:
                     arr = arr[:, :, 0]   # take first channel if multi-channel
-                return arr
-    except Exception:
-        pass
-    return None
+                return arr, None
+    except Exception as e:
+        return None, f'_DS.mat file not readable ({type(e).__name__}: {e})'
+    names = sorted(key for key in mat if not key.startswith('__'))
+    return None, f'no known IR variable in the _DS.mat file (it holds {names})'
 
 
 # ---------------------------------------------------------------------------
@@ -182,7 +194,15 @@ def boxes_to_mask(boxes, H: int, W: int) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 def convert(kfuji_preprocessed: str, out_dir: str, num_frames: int, seed: int,
-            mask_type: str = 'ellipse'):
+            mask_type: str = 'ellipse', val_split: bool = False,
+            strict_ir: bool = False):
+    old_val = os.path.join(out_dir, 'val.txt')
+    if not val_split and os.path.exists(old_val):
+        raise RuntimeError(
+            f'{old_val} exists from an earlier run with --val-split. Without that option '
+            'its samples would also go to test.txt, and the trainer would select its '
+            'checkpoint on test samples. Pass --val-split, or delete val.txt.')
+
     random.seed(seed)
     np.random.seed(seed)
 
@@ -209,11 +229,13 @@ def convert(kfuji_preprocessed: str, out_dir: str, num_frames: int, seed: int,
 
     print(f"Splits: {len(train_names)} train, {len(val_names)} val, {len(test_names)} test")
 
-    # We merge val into test (both are small held-out sets)
-    eval_names = val_names + test_names
+    if val_split and not val_names:
+        raise RuntimeError(f"--val-split needs {os.path.join(sets_dir, 'val.txt')}, "
+                           'which is missing or empty')
 
-    good_train, good_eval = [], []
+    good_train, good_val, good_test = [], [], []
     skipped = 0
+    ir_fallbacks = {}   # reason → number of samples that use the green channel
 
     def process_one(name, split_list):
         nonlocal skipped
@@ -257,8 +279,11 @@ def convert(kfuji_preprocessed: str, out_dir: str, num_frames: int, seed: int,
 
         # Load IR (from _DS.mat or fallback to green channel)
         mat_path = os.path.join(img_dir, base + '_DS.mat')
-        ir_img = load_ir_from_mat(mat_path)
+        ir_img, ir_problem = load_ir_from_mat(mat_path)
         if ir_img is None:
+            if strict_ir:
+                raise RuntimeError(f'{base}: no IR channel, {ir_problem} [{mat_path}]')
+            ir_fallbacks[ir_problem] = ir_fallbacks.get(ir_problem, 0) + 1
             ir_img = rgb[:, :, 1].astype(np.float32)   # green channel proxy
         else:
             # Resize IR to match RGB resolution if needed
@@ -284,21 +309,44 @@ def convert(kfuji_preprocessed: str, out_dir: str, num_frames: int, seed: int,
     for name in train_names:
         process_one(name, good_train)
 
+    # Same order with and without --val-split, so the simulated noise is the same.
     print("Converting eval samples...")
-    for name in eval_names:
-        process_one(name, good_eval)
+    for name in val_names:
+        process_one(name, good_val)
+    for name in test_names:
+        process_one(name, good_test)
 
-    print(f"Done: {len(good_train)} train, {len(good_eval)} eval  (skipped {skipped})")
+    if not val_split:
+        # Merge val into test (both are small held-out sets)
+        good_test = good_val + good_test
+        good_val = []
 
-    if not good_train and not good_eval:
+    counts = f"{len(good_train)} train, "
+    if val_split:
+        counts += f"{len(good_val)} val, "
+    print(f"Done: {counts}{len(good_test)} test  (skipped {skipped})")
+
+    n_done = len(good_train) + len(good_val) + len(good_test)
+    n_fallback = sum(ir_fallbacks.values())
+    print(f"IR channel: {n_done - n_fallback} of {n_done} samples use it, "
+          f"{n_fallback} fell back to the RGB green channel")
+    for reason, n in sorted(ir_fallbacks.items(), key=lambda item: -item[1]):
+        print(f"  [WARN] {n} samples: {reason}")
+
+    if n_done == 0:
         print("[ERROR] No samples converted.")
         sys.exit(1)
+    if val_split and not good_val:
+        raise RuntimeError('--val-split: none of the validation samples could be converted')
 
     # Write split files
     with open(os.path.join(out_dir, 'train.txt'), 'w') as f:
         f.write('\n'.join(good_train) + '\n')
     with open(os.path.join(out_dir, 'test.txt'), 'w') as f:
-        f.write('\n'.join(good_eval) + '\n')
+        f.write('\n'.join(good_test) + '\n')
+    if val_split:
+        with open(old_val, 'w') as f:
+            f.write('\n'.join(good_val) + '\n')
 
     print(f"Output: {out_dir}")
 
@@ -329,6 +377,12 @@ def main():
     parser.add_argument('--mask-type', default='ellipse', choices=['box', 'ellipse'],
                         help='GT mask source: ellipse=CSV annotations (tighter), '
                              'box=square_annotations1 XMLs (original)')
+    parser.add_argument('--val-split', action='store_true',
+                        help="Write the dataset's own validation list to val.txt and leave "
+                             'those samples out of test.txt (default: merge them into test.txt)')
+    parser.add_argument('--strict-ir', action='store_true',
+                        help='Stop if the IR channel of a sample cannot be read, instead of '
+                             'using the RGB green channel')
     parser.add_argument('--seed',       type=int, default=42)
     args = parser.parse_args()
 
@@ -338,6 +392,8 @@ def main():
         num_frames         = args.num_frames,
         seed               = args.seed,
         mask_type          = args.mask_type,
+        val_split          = args.val_split,
+        strict_ir          = args.strict_ir,
     )
 
 

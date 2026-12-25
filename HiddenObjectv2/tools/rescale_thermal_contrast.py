@@ -18,7 +18,11 @@ The cooling-rate gap scales linearly with α:
                          →  α=0.1 gives gap ≈ 0.63°C
 
 Output: new dataset directory with rescaled Thermal/*.npy, and
-symlinks for RGB/, Label/, Counts/, train.txt, test.txt.
+symlinks for those of RGB/, Label/, Counts/, Times/, train.txt, val.txt and
+test.txt that the source has. The frame times stay valid because no frame is added
+or removed. Truth/ is not carried over: the ambient temperature used here is an
+estimate and noise is added, so the stored parameters no longer describe the
+new frames exactly.
 
 Usage (from Code/HiddenObjectv2/):
     python tools/rescale_thermal_contrast.py \\
@@ -40,32 +44,30 @@ def rescale_thermal(src_dir, dst_dir, scale, noise_std, seed):
     dst_thermal = os.path.join(dst_dir, 'Thermal')
     os.makedirs(dst_thermal, exist_ok=True)
 
-    # Symlink non-thermal directories and split files
-    for item in ['RGB', 'Label', 'Counts']:
+    # Symlink the non-thermal directories and split files the source has. lexists also
+    # finds a dangling link of an earlier run
+    missing = []
+    for item in ['RGB', 'Label', 'Counts', 'Times', 'train.txt', 'val.txt', 'test.txt']:
         src_path = os.path.join(os.path.abspath(src_dir), item)
         dst_path = os.path.join(dst_dir, item)
-        if os.path.exists(dst_path):
-            os.remove(dst_path)
-        os.symlink(src_path, dst_path)
-
-    for item in ['train.txt', 'test.txt']:
-        src_path = os.path.join(os.path.abspath(src_dir), item)
-        dst_path = os.path.join(dst_dir, item)
-        if os.path.exists(dst_path):
+        if os.path.lexists(dst_path):
             os.remove(dst_path)
         if os.path.exists(src_path):
             os.symlink(src_path, dst_path)
+        else:
+            missing.append(item)
+    if missing:
+        print(f'  Not in the source, so not linked: {", ".join(missing)}')
 
     # Symlink any split directories
     for item in os.listdir(src_dir):
         if item.startswith('splits_'):
             src_path = os.path.join(os.path.abspath(src_dir), item)
             dst_path = os.path.join(dst_dir, item)
-            if os.path.exists(dst_path):
-                if os.path.islink(dst_path):
-                    os.remove(dst_path)
-                else:
-                    continue
+            if os.path.islink(dst_path):
+                os.remove(dst_path)
+            elif os.path.exists(dst_path):
+                continue
             os.symlink(src_path, dst_path)
 
     # Process thermal files

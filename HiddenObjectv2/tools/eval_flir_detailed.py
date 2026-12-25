@@ -28,16 +28,10 @@ _HERE  = os.path.dirname(os.path.abspath(__file__))
 _ROOT  = os.path.dirname(_HERE)
 sys.path.insert(0, _ROOT)
 
-import importlib.util
-_spec = importlib.util.spec_from_file_location(
-    'train_synthetic', os.path.join(_HERE, 'train_synthetic.py'))
-_ts = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_ts)
-SyntheticModel = _ts.SyntheticModel
-
 from dataloader.thermal_sequence_dataset import (
     ThermalSequenceDataset, ThermalSequenceValPre,
 )
+from tools.inspect_checkpoint import load_model_for_eval
 
 MEAN = [0.485, 0.456, 0.406]
 STD  = [0.229, 0.224, 0.225]
@@ -64,10 +58,11 @@ def evaluate_detailed(model, dataset, data_dir, device):
 
         rgb   = sample['data'].unsqueeze(0).to(device)
         therm = sample['thermal_seq'].unsqueeze(0).to(device)
+        times = sample['times'].unsqueeze(0).to(device)
         lbl   = sample['label'].numpy().astype(np.uint8)
         lH, lW = lbl.shape
 
-        seg_out = model(rgb, therm)
+        seg_out = model(rgb, therm, times=times)
         if seg_out.shape[-2:] != (lH, lW):
             seg_out = F.interpolate(seg_out, size=(lH, lW),
                                     mode='bilinear', align_corners=False)
@@ -182,22 +177,10 @@ def main():
 
     device = torch.device(args.device if torch.cuda.is_available() else 'cpu')
 
-    # Build model
-    model = SyntheticModel(
-        num_classes=2,
-        physics_hidden_dim=64, physics_out_dim=64,
-        num_temporal_frames=args.num_frames,
-        decoder_dim=128, pcaf_num_heads=4,
-        img_size=(args.img_h, args.img_w),
-        backbone_type=args.backbone,
-    ).to(device)
-
-    ckpt_data = torch.load(args.ckpt, map_location='cpu')
-    state = ckpt_data if not isinstance(ckpt_data, dict) else \
-        ckpt_data.get('model_state', ckpt_data.get('model', ckpt_data.get('state_dict', ckpt_data)))
-    missing, unexpected = model.load_state_dict(state, strict=False)
-    print(f'Loaded: {len(missing)} missing, {len(unexpected)} unexpected keys')
-    model.eval()
+    # Load model
+    model, cfg = load_model_for_eval(
+        args.ckpt, device, passes_times=True, num_classes=2, backbone_type=args.backbone,
+        num_frames=args.num_frames, img_size=(args.img_h, args.img_w))
 
     # Build dataset
     setting = {
@@ -215,7 +198,8 @@ def main():
     }
     pre = ThermalSequenceValPre(mean=MEAN, std=STD)
     dataset = ThermalSequenceDataset(setting=setting, split_name='val',
-                                     preprocess=pre, num_frames=args.num_frames)
+                                     preprocess=pre, num_frames=args.num_frames,
+                                     frame_interval=cfg['thermal_dt'])
     print(f'Dataset: {len(dataset)} samples from {args.data_dir}')
 
     # Evaluate

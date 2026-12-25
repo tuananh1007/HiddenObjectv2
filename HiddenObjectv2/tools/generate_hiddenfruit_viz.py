@@ -22,16 +22,10 @@ _HERE  = os.path.dirname(os.path.abspath(__file__))
 _ROOT  = os.path.dirname(_HERE)
 sys.path.insert(0, _ROOT)
 
-import importlib.util
-_spec = importlib.util.spec_from_file_location(
-    'train_synthetic', os.path.join(_HERE, 'train_synthetic.py'))
-_ts = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_ts)
-SyntheticModel = _ts.SyntheticModel
-
 from dataloader.thermal_sequence_dataset import (
     ThermalSequenceDataset, ThermalSequenceValPre,
 )
+from tools.inspect_checkpoint import load_model_for_eval
 
 DATA_DIR = os.path.join(_ROOT, 'datasets', 'HiddenFruits_Real')
 OUT_DIR  = os.path.join(_ROOT, '..', '..', 'Docs', 'IJCV_SI_HiddenObjects', 'figures')
@@ -40,19 +34,13 @@ IMAGENET_STD  = np.array([0.229, 0.224, 0.225])
 
 
 def load_model(ckpt_path, num_frames=8, device='cuda'):
-    ckpt  = torch.load(ckpt_path, map_location=device)
-    model = SyntheticModel(
-        num_classes=2, physics_hidden_dim=64, physics_out_dim=64,
-        num_temporal_frames=num_frames, decoder_dim=128,
-        pcaf_num_heads=4, img_size=(480, 360),
-        backbone_type='vmamba_tiny', w_contrast=0.0,
-    ).to(device)
-    model.load_state_dict(ckpt['model_state'], strict=False)
-    model.eval()
+    model, _ = load_model_for_eval(
+        ckpt_path, device, passes_times=True, num_classes=2, backbone_type='vmamba_tiny',
+        num_frames=num_frames, img_size=(480, 360))
     return model
 
 
-def make_dataset(num_frames=8):
+def make_dataset(num_frames=8, frame_interval=0.1):
     mean = [0.485, 0.456, 0.406]
     std  = [0.229, 0.224, 0.225]
     setting = {
@@ -69,16 +57,18 @@ def make_dataset(num_frames=8):
         'class_names':    ['background', 'object'],
     }
     val_pre = ThermalSequenceValPre(mean=mean, std=std)
-    return ThermalSequenceDataset(setting, 'val', val_pre, num_frames)
+    return ThermalSequenceDataset(setting, 'val', val_pre, num_frames,
+                                  frame_interval=frame_interval)
 
 
 def predict(model, sample, device):
     rgb   = sample['data'].unsqueeze(0).to(device)
     therm = sample['thermal_seq'].unsqueeze(0).to(device)
+    times = sample['times'].unsqueeze(0).to(device)
     label = sample['label'].numpy()
     lH, lW = label.shape
     with torch.no_grad():
-        seg_out = model(rgb, therm)
+        seg_out = model(rgb, therm, times=times)
         if seg_out.shape[-2:] != (lH, lW):
             seg_out = F.interpolate(seg_out, size=(lH, lW),
                                     mode='bilinear', align_corners=False)
@@ -131,7 +121,8 @@ def main():
     print(f'Device: {device}')
 
     model = load_model(args.ckpt, num_frames=args.num_frames, device=device)
-    dataset = make_dataset(num_frames=args.num_frames)
+    dataset = make_dataset(num_frames=args.num_frames,
+                           frame_interval=model.model_config['thermal_dt'])
     print(f'Test set size: {len(dataset)}')
 
     # Compute per-sample IoU to select representative examples

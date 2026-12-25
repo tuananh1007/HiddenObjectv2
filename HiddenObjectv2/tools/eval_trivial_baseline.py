@@ -1,119 +1,215 @@
 """
-Trivial Baseline Evaluation — Cooling-Rate Threshold
+Trivial Baseline Evaluation — thresholds without any learning
 
-Demonstrates that a zero-parameter baseline (single threshold on thermal
-cooling rate) achieves ~99.25% mIoU on KFuji, proving benchmark saturation.
+A dataset that one threshold on the thermal data solves cannot support a claim about
+learned physics. This tool measures how far single thresholds get.
 
-Baselines computed:
+Baselines computed by default:
   1. All-background: predict class 0 for every pixel
   2. Single-frame threshold: T_frame0 > τ  (warm = fruit)
-  3. Cooling-rate threshold: (T_frame0 - T_frame3) > τ  (fast-cooling = fruit)
+  3. Cooling-rate threshold: (T_frame0 - T_last) > τ  (fast-cooling = fruit)
 
-For baselines 2 & 3, the optimal threshold τ is swept on the TEST set itself
-(i.e., oracle threshold), making the baseline as strong as possible.  This is
-intentional: even with oracle access, the trivial method establishes a ceiling
-for what thermal signal alone can achieve without any learned parameters.
+For baselines 2 & 3, the threshold τ is swept on the evaluated split itself (i.e.,
+oracle threshold), making the baseline as strong as possible: it is the ceiling of
+what one global threshold on that signal can reach.
 
-Reports: mIoU, IoU_bg, IoU_fruit for each baseline.
+With --extended, the sweep also covers signals that need no labels:
+  - first, last and mean frame, each minus its image median (removes the scene's
+    overall temperature)
+  - the same three after a Gaussian blur of the frame (--blur-sigma pixels; removes
+    sensor noise)
+  - |T_frame0 - T_last|, so that warming and cooling both count
+Either side of the threshold may be the object ("> τ" or "<= τ"), since a hidden
+object can be colder than its surroundings. Two scores are reported per signal: with
+the side and threshold chosen on the evaluated split (oracle, upper bound), and with
+both chosen on the training labels (--train-file). The second is a fair competitor
+for a trained model.
+
+Reports: mIoU, IoU_bg, IoU_fruit for each baseline, pooled over pixels. Pixels
+labelled 255 are ignored; every other non-zero label counts as fruit. Pixels are
+binned between the candidate thresholds, so memory use does not grow with the
+number of images, and the counts at each threshold are exact.
 
 Usage (from Code/HiddenObjectv2/):
     conda run -n hiddenfruit python tools/eval_trivial_baseline.py \
         --data-dir datasets/KFuji_HiddenFruits \
         --split test
 
-    # Specific GT variant:
+    # All signals, with the threshold also chosen on the training split
     conda run -n hiddenfruit python tools/eval_trivial_baseline.py \
-        --data-dir datasets/KFuji_HiddenFruits_BBox \
-        --split test
+        --data-dir datasets/HiddenFruits_HeatPulse --extended
 """
 
 import os
+import sys
+import json
 import argparse
 import numpy as np
 from PIL import Image
 
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(_HERE))
+
+from tools.metrics import IGNORE_LABEL, confusion_matrix, metrics_from_confusion
+
+# Signals of baselines 2 and 3, always computed
+FRAME0, COOLING = 'T0', 'T0 - Tlast'
+
 
 def load_sample(data_dir, name):
-    """Load thermal frames 0 & last + binary label for a single sample."""
+    """Load a sample: (thermal [T, H, W] float32, label [H, W] with 0, 1 or 255)."""
     therm_path = os.path.join(data_dir, 'Thermal', f'{name}.npy')
-    thermal = np.load(therm_path, mmap_mode='r')  # [T, H, W]
-    frame0 = thermal[0].copy()
-    frame_last = thermal[-1].copy()
+    thermal = np.load(therm_path).astype(np.float32)
+    if not np.isfinite(thermal).all():
+        raise ValueError(f'{therm_path} holds values that are not finite')
 
     label_path = os.path.join(data_dir, 'Label', f'{name}.png')
-    label = np.array(Image.open(label_path).convert('L'), dtype=np.int32)
-    label = (label > 0).astype(np.int32)
-
-    return frame0, frame_last, label
-
-
-def compute_iou_per_class(preds, labels, num_classes=2):
-    """Returns (mIoU, [IoU_bg, IoU_fruit])."""
-    ious = []
-    for c in range(num_classes):
-        tp = np.sum((preds == c) & (labels == c))
-        fn = np.sum((preds != c) & (labels == c))
-        fp = np.sum((preds == c) & (labels != c))
-        denom = tp + fn + fp
-        ious.append(tp / denom if denom > 0 else float('nan'))
-    miou = float(np.nanmean(ious))
-    return miou, ious
+    raw = np.array(Image.open(label_path).convert('L'), dtype=np.int32)
+    if raw.shape != thermal.shape[1:]:
+        raise ValueError(f'{name}: label {raw.shape} and thermal frames {thermal.shape[1:]} '
+                         'differ in size')
+    label = np.where(raw == IGNORE_LABEL, IGNORE_LABEL, (raw > 0).astype(np.int32))
+    return thermal, label
 
 
-def eval_all_background(all_labels):
-    """Baseline 1: predict background everywhere."""
-    preds = np.zeros_like(all_labels)
-    return compute_iou_per_class(preds, all_labels)
+def compute_signals(thermal, extended=False, blur_sigma=2.0):
+    """{signal name: [H, W] array}, computed from the frames only."""
+    first, last = thermal[0], thermal[-1]
+    signals = {FRAME0: first, COOLING: first - last}
+    if extended:
+        from scipy.ndimage import gaussian_filter
+        signals['|T0 - Tlast|'] = np.abs(first - last)
+        frames = {'T0': first, 'Tlast': last, 'Tmean': thermal.mean(axis=0)}
+        for key, frame in frames.items():
+            signals[f'{key} - median'] = frame - np.median(frame)
+        for key, frame in frames.items():
+            smooth = gaussian_filter(frame, blur_sigma)
+            signals[f'blur({key}) - median'] = smooth - np.median(smooth)
+    return signals
 
 
-def eval_threshold(all_signal, all_labels, n_steps=500):
+class ThresholdSweep:
+    """Pixel counts of one signal between equally spaced thresholds, per class."""
+
+    def __init__(self, low, high, n_steps):
+        self.thresholds = np.linspace(low, high, n_steps)
+        self.pos = np.zeros(n_steps + 1, dtype=np.int64)   # object pixels per bin
+        self.neg = np.zeros(n_steps + 1, dtype=np.int64)   # background pixels per bin
+
+    def add(self, signal, label):
+        # Bin i holds the pixels that exceed exactly the first i thresholds
+        bins = np.searchsorted(self.thresholds, signal.ravel().astype(np.float64), side='left')
+        flat = label.ravel()
+        n = len(self.pos)
+        self.pos += np.bincount(bins[flat == 1], minlength=n)
+        self.neg += np.bincount(bins[flat == 0], minlength=n)
+
+    def best(self, both_sides=False, select_by='miou'):
+        """
+        The rule with the highest mIoU or object IoU on the pixels added.
+
+        Returns dict(side, tau, cm); side '>' means signal > tau is the object,
+        '<=' the opposite, which is tried only if both_sides is set.
+        """
+        n_pos, n_neg = self.pos.sum(), self.neg.sum()
+        # Pixels above threshold j are those of all bins after j
+        above_pos = n_pos - np.cumsum(self.pos)[:-1]
+        above_neg = n_neg - np.cumsum(self.neg)[:-1]
+        best, best_score = None, -1.0
+        for side in ('>', '<=') if both_sides else ('>',):
+            tp, fp = (above_pos, above_neg) if side == '>' else (n_pos - above_pos, n_neg - above_neg)
+            iou_fr = tp / (n_pos + fp)
+            with np.errstate(invalid='ignore'):     # 0/0 only without any background pixel
+                iou_bg = (n_neg - fp) / (n_neg + n_pos - tp)
+            score = (iou_bg + iou_fr) / 2.0 if select_by == 'miou' else iou_fr
+            j = int(np.nanargmax(score))
+            if score[j] > best_score:
+                best_score = score[j]
+                cm = np.array([[n_neg - fp[j], fp[j]], [n_pos - tp[j], tp[j]]], dtype=np.int64)
+                best = {'side': side, 'tau': float(self.thresholds[j]), 'cm': cm}
+        return best
+
+
+def sweep_split(data_dir, names, n_steps, extended=False, blur_sigma=2.0, fixed_rules=None,
+                progress=False):
     """
-    Sweep threshold on `signal > τ` → fruit, find oracle-best mIoU.
-    Returns (best_miou, best_ious, best_threshold).
+    Read a split twice: once for the range of each signal, once to count pixels.
 
-    Uses searchsorted for O(N log N + n_steps log N) instead of
-    O(N * n_steps) brute force.
+    fixed_rules {signal: {'side', 'tau'}} are applied as they are during the second
+    pass.
+
+    Returns ({signal: ThresholdSweep}, {signal: confusion matrix of its fixed rule},
+             stats) with stats = pixel counts per class and mean signals per class.
     """
-    sig_min = float(np.min(all_signal))
-    sig_max = float(np.max(all_signal))
-    thresholds = np.linspace(sig_min, sig_max, n_steps)
+    low, high, sums = {}, {}, {}
+    n_pixels = np.zeros(2, dtype=np.int64)
+    n_ignored = 0
+    for i, name in enumerate(names):
+        thermal, label = load_sample(data_dir, name)
+        masks = [label == 0, label == 1]
+        keep = label != IGNORE_LABEL
+        n_pixels += [m.sum() for m in masks]
+        n_ignored += int((~keep).sum())
+        for key, sig in compute_signals(thermal, extended, blur_sigma).items():
+            if keep.any():
+                low[key]  = min(low.get(key, np.inf), float(sig[keep].min()))
+                high[key] = max(high.get(key, -np.inf), float(sig[keep].max()))
+            sums[key] = sums.get(key, 0) + np.array([sig[m].sum(dtype=np.float64) for m in masks])
+        if progress and (i + 1) % 50 == 0:
+            print(f'  Loaded {i + 1}/{len(names)} samples...')
+    if n_pixels[1] == 0:
+        raise ValueError(f'none of the {len(names)} samples has a labelled object pixel, so no '
+                         'threshold can be scored')
 
-    n_pos = int(np.sum(all_labels == 1))
-    n_neg = int(np.sum(all_labels == 0))
+    sweeps = {key: ThresholdSweep(low[key], high[key], n_steps) for key in low}
+    fixed = {key: np.zeros((2, 2), dtype=np.int64) for key in fixed_rules or {}}
+    for name in names:
+        thermal, label = load_sample(data_dir, name)
+        for key, sig in compute_signals(thermal, extended, blur_sigma).items():
+            sweeps[key].add(sig, label)
+            if key in fixed:
+                rule = fixed_rules[key]
+                above = sig.astype(np.float64) > rule['tau']
+                fixed[key] += confusion_matrix(above if rule['side'] == '>' else ~above, label)
+    with np.errstate(invalid='ignore'):
+        means = {key: s / n_pixels for key, s in sums.items()}
+    return sweeps, fixed, {'n_pixels': n_pixels, 'n_ignored': n_ignored, 'means': means}
 
-    sig_pos = np.sort(all_signal[all_labels == 1])
-    sig_neg = np.sort(all_signal[all_labels == 0])
 
-    best_miou = -1.0
-    best_ious = None
-    best_tau = None
+def read_names(path):
+    with open(path) as f:
+        names = [line.strip() for line in f if line.strip()]
+    if not names:
+        raise ValueError(f'{path} lists no samples')
+    return names
 
-    for tau in thresholds:
-        # pred=1 where signal > tau
-        tp1 = n_pos - int(np.searchsorted(sig_pos, tau, side='right'))
-        fp1 = n_neg - int(np.searchsorted(sig_neg, tau, side='right'))
-        fn1 = n_pos - tp1
-        tp0 = n_neg - fp1
-        fp0 = fn1
-        fn0 = fp1
 
-        d_bg = tp0 + fp0 + fn0
-        d_fr = tp1 + fp1 + fn1
-        iou_bg = tp0 / d_bg if d_bg > 0 else float('nan')
-        iou_fr = tp1 / d_fr if d_fr > 0 else float('nan')
-        miou = (iou_bg + iou_fr) / 2.0
-
-        if miou > best_miou:
-            best_miou = miou
-            best_ious = [iou_bg, iou_fr]
-            best_tau = float(tau)
-
-    return best_miou, best_ious, best_tau
+def print_extended(rows, split):
+    """Table of all signals: threshold tuned on the evaluated split and on train."""
+    rule = lambda r: f'{r["side"]:>2} {r["tau"]:.3f}'
+    print('=' * 100)
+    print('ALL SIGNALS (either side of the threshold may be the object)')
+    print('=' * 100)
+    print(f'{"":<24}|{f"threshold chosen on {split} (oracle)":^36}|{"threshold chosen on train labels":^36}')
+    cols = f'{"rule":>14} {"IoU_fr":>9} {"mIoU":>9}  '
+    print(f'{"Signal":<24}|{cols} |{cols}')
+    print('-' * 100)
+    for key, row in rows.items():
+        cells = [f'{rule(row[k]):>14} {row[k]["object_iou"]*100:>8.2f}% {row[k]["miou"]*100:>8.2f}%  '
+                 for k in ('oracle', 'train')]
+        print(f'{key:<24}|{cells[0]} |{cells[1]}')
+    print('-' * 100)
+    for k, text in (('oracle', f'chosen on {split}'), ('train', 'chosen on train')):
+        key = max(rows, key=lambda s: rows[s][k]['object_iou'])
+        print(f'Best object IoU, threshold {text}: {rows[key][k]["object_iou"]*100:.2f}%  '
+              f'(mIoU {rows[key][k]["miou"]*100:.2f}%)  signal: {key}')
+    print('Note: naming the best row picks the signal on the evaluated split in both cases.')
+    print()
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Trivial baseline evaluation on KFuji thermal sequences')
+        description='Trivial baseline evaluation on thermal sequences')
     parser.add_argument('--data-dir', required=True,
                         help='Dataset root (e.g., datasets/KFuji_HiddenFruits)')
     parser.add_argument('--split', default='test', choices=['train', 'test'],
@@ -122,56 +218,66 @@ def main():
                         help='Number of threshold steps for sweep (default: 500)')
     parser.add_argument('--test-file', default=None,
                         help='Override split file (default: <data-dir>/<split>.txt)')
+    parser.add_argument('--extended', action='store_true',
+                        help='Also evaluate the label-free signals, and thresholds chosen on '
+                             'the training split')
+    parser.add_argument('--train-file', default=None,
+                        help='With --extended: samples whose labels choose the threshold '
+                             '(default: <data-dir>/train.txt)')
+    parser.add_argument('--blur-sigma', type=float, default=2.0,
+                        help='With --extended: sigma of the Gaussian blur in pixels (default: 2)')
+    parser.add_argument('--select-by', default='miou', choices=['miou', 'object_iou'],
+                        help='Score that chooses the thresholds (default: miou)')
+    parser.add_argument('--out-json', default=None, help='Also write the results to this file')
     args = parser.parse_args()
+    if args.n_steps < 2:
+        parser.error('--n-steps must be at least 2')
+    if args.train_file and not args.extended:
+        parser.error('--train-file is used only with --extended')
 
     # Load split file
     split_file = args.test_file or os.path.join(args.data_dir, f'{args.split}.txt')
-    with open(split_file) as f:
-        names = [line.strip() for line in f if line.strip()]
+    names = read_names(split_file)
     print(f'Dataset: {args.data_dir}')
     print(f'Split: {args.split} ({len(names)} samples)')
     print()
 
-    # Load all data
-    all_labels = []
-    all_frame0 = []
-    all_cooling = []
+    # Thresholds from the training labels, before the evaluated split is read
+    train_rules = None
+    if args.extended:
+        train_file = args.train_file or os.path.join(args.data_dir, 'train.txt')
+        train_names = read_names(train_file)
+        overlap = len(set(names) & set(train_names))
+        if overlap:
+            print(f'WARNING: {overlap} of the {len(names)} evaluated samples are also in '
+                  f'{train_file}; the "chosen on train" scores are not independent. '
+                  f'Use --train-file for folds.\n')
+        sweeps, _, _ = sweep_split(args.data_dir, train_names, args.n_steps, True, args.blur_sigma)
+        train_rules = {key: sw.best(True, args.select_by) for key, sw in sweeps.items()}
 
-    for i, name in enumerate(names):
-        frame0, frame_last, label = load_sample(args.data_dir, name)
-        cooling_rate = frame0 - frame_last
+    sweeps, fixed, stats = sweep_split(args.data_dir, names, args.n_steps, args.extended,
+                                       args.blur_sigma, train_rules, progress=True)
+    n_bg, n_fr = (int(n) for n in stats['n_pixels'])
 
-        all_labels.append(label.ravel())
-        all_frame0.append(frame0.ravel())
-        all_cooling.append(cooling_rate.ravel())
-
-        if (i + 1) % 50 == 0:
-            print(f'  Loaded {i + 1}/{len(names)} samples...')
-
-    all_labels = np.concatenate(all_labels)
-    all_frame0 = np.concatenate(all_frame0)
-    all_cooling = np.concatenate(all_cooling)
-    n_pixels = len(all_labels)
-
-    print(f'  Total pixels: {n_pixels:,}')
-    fg_frac = np.mean(all_labels > 0) * 100
-    print(f'  Foreground coverage: {fg_frac:.2f}%')
+    print(f'  Total pixels: {n_bg + n_fr:,}')
+    if stats['n_ignored']:
+        print(f'  Ignored pixels (label {IGNORE_LABEL}): {stats["n_ignored"]:,}')
+    print(f'  Foreground coverage: {n_fr / (n_bg + n_fr) * 100:.2f}%')
     print()
 
     # Thermal statistics
-    fruit_mask = all_labels == 1
-    bg_mask = all_labels == 0
     print('Thermal statistics:')
-    print(f'  Frame 0 — fruit mean: {np.mean(all_frame0[fruit_mask]):.2f} C, '
-          f'bg mean: {np.mean(all_frame0[bg_mask]):.2f} C, '
-          f'gap: {np.mean(all_frame0[fruit_mask]) - np.mean(all_frame0[bg_mask]):.2f} C')
-    print(f'  Cooling — fruit mean: {np.mean(all_cooling[fruit_mask]):.2f} C, '
-          f'bg mean: {np.mean(all_cooling[bg_mask]):.2f} C, '
-          f'gap: {np.mean(all_cooling[fruit_mask]) - np.mean(all_cooling[bg_mask]):.2f} C')
+    for title, key in (('Frame 0', FRAME0), ('Cooling', COOLING)):
+        bg, fr = stats['means'][key]
+        print(f'  {title} — fruit mean: {fr:.2f} C, bg mean: {bg:.2f} C, gap: {fr - bg:.2f} C')
     print()
 
+    def score(cm):
+        m = metrics_from_confusion(cm)
+        return m['miou'], m['iou_per_class']
+
     # ── Baseline 1: All-background ──
-    miou_bg, ious_bg = eval_all_background(all_labels)
+    miou_bg, ious_bg = score([[n_bg, 0], [n_fr, 0]])
     print('=' * 65)
     print('Baseline 1: All-background (predict class 0 everywhere)')
     print(f'  mIoU:      {miou_bg * 100:.2f}%')
@@ -181,7 +287,8 @@ def main():
 
     # ── Baseline 2: Single-frame threshold ──
     print('Sweeping single-frame threshold (T_frame0 > tau)...')
-    miou_sf, ious_sf, tau_sf = eval_threshold(all_frame0, all_labels, args.n_steps)
+    best_sf = sweeps[FRAME0].best(select_by=args.select_by)
+    tau_sf, (miou_sf, ious_sf) = best_sf['tau'], score(best_sf['cm'])
     print('=' * 65)
     print(f'Baseline 2: Single-frame threshold (T_frame0 > {tau_sf:.3f} C)')
     print(f'  mIoU:      {miou_sf * 100:.2f}%')
@@ -191,7 +298,8 @@ def main():
 
     # ── Baseline 3: Cooling-rate threshold ──
     print('Sweeping cooling-rate threshold (T_frame0 - T_last > tau)...')
-    miou_cr, ious_cr, tau_cr = eval_threshold(all_cooling, all_labels, args.n_steps)
+    best_cr = sweeps[COOLING].best(select_by=args.select_by)
+    tau_cr, (miou_cr, ious_cr) = best_cr['tau'], score(best_cr['cm'])
     print('=' * 65)
     print(f'Baseline 3: Cooling-rate threshold (delta_T > {tau_cr:.3f} C)')
     print(f'  mIoU:      {miou_cr * 100:.2f}%')
@@ -214,6 +322,35 @@ def main():
     print(f'The cooling-rate baseline has ZERO learnable parameters —')
     print(f'the threshold is the only free choice, and it was given')
     print(f'oracle access to pick the best value.')
+
+    rows = {}
+    if args.extended:
+        for key, sweep in sweeps.items():
+            rows[key] = {}
+            oracle = sweep.best(True, args.select_by)
+            for how, rule, cm in (('oracle', oracle, oracle['cm']),
+                                  ('train', train_rules[key], fixed[key])):
+                rows[key][how] = {'side': rule['side'], 'tau': rule['tau'],
+                                  **metrics_from_confusion(cm)}
+        print()
+        print_extended(rows, args.split)
+
+    if args.out_json:
+        report = {
+            'data_dir': args.data_dir, 'split_file': split_file, 'n_samples': len(names),
+            'foreground_fraction': n_fr / (n_bg + n_fr), 'select_by': args.select_by,
+            'baselines': {
+                'all_background': {'miou': miou_bg, 'object_iou': ious_bg[1]},
+                'single_frame': {'tau': tau_sf, 'miou': miou_sf, 'object_iou': ious_sf[1]},
+                'cooling_rate': {'tau': tau_cr, 'miou': miou_cr, 'object_iou': ious_cr[1]},
+            },
+            'signals': rows,
+        }
+        out_dir = os.path.dirname(os.path.abspath(args.out_json))
+        os.makedirs(out_dir, exist_ok=True)
+        with open(args.out_json, 'w') as f:
+            json.dump(report, f, indent=2)
+        print(f'Saved: {args.out_json}')
 
 
 if __name__ == '__main__':

@@ -19,7 +19,24 @@ Method:
     i.e., maximum uncertainty = privacy protection.
   - Total loss = L_fruit + privacy_lambda * L_priv
 
-Starting from a pretrained fruit checkpoint (--resume), so Stage 1 is skipped.
+Starting from a pretrained fruit checkpoint (--resume), so Stage 1 is skipped. The model
+is rebuilt from the settings stored in that checkpoint (thermal encoder, temporal PCAF,
+...) and every weight has to fit; otherwise the script stops. For a checkpoint without
+stored settings, --backbone, --num-frames, --img-h and --img-w describe the model.
+
+The person frames come from <flir-dir>/train.txt. evaluate_privacy.py scores
+<flir-dir>/test.txt, so the suppression is measured on frames that were not trained
+on. The two lists still share frames and videos unless the dataset was built with
+`tools/prepare_flir_adas_thermal.py --split-by-video`.
+
+Selection of best.pth. With a fruit validation list (--val-file, or <data-dir>/val.txt if
+it exists), best.pth is the checkpoint with the highest fruit mIoU on that list. After
+training it is loaded again and scored once on the fruit test.txt ("Test fruit mIoU"). A
+validation list that shares samples with train.txt or test.txt is refused. Without a
+validation list the fruit test split selects the checkpoint, as in earlier versions; the
+reported score is then biased upwards and a warning says so. Every checkpoint stores what
+selected best.pth: 'selection_split' ('val' or 'test') and 'selection_file'. Its scores
+('miou', 'best_miou') are on that split.
 
 Usage:
     CUDA_VISIBLE_DEVICES=0 python train_privacy.py \\
@@ -79,6 +96,8 @@ SyntheticModel = _ts.SyntheticModel
 compute_miou   = _ts.compute_miou
 TeeLogger      = _ts.TeeLogger
 
+from tools.inspect_checkpoint import load_model_for_eval
+
 
 # ===========================================================================
 # Privacy loss: entropy maximization
@@ -124,8 +143,8 @@ def entropy_maximization_loss(logits: torch.Tensor, eps: float = 1e-8) -> torch.
 # ===========================================================================
 
 @torch.no_grad()
-def validate(model, val_dataset, device, num_classes, log, val_hw=None):
-    """Simple mIoU validation loop."""
+def validate(model, val_dataset, device, num_classes, log, val_hw=None, split_name='Val'):
+    """mIoU on val_dataset, logged under split_name."""
     model.eval()
     all_preds  = []
     all_labels = []
@@ -134,6 +153,7 @@ def validate(model, val_dataset, device, num_classes, log, val_hw=None):
         sample = val_dataset[i]
         rgb   = sample['data'].unsqueeze(0).to(device)
         therm = sample['thermal_seq'].unsqueeze(0).to(device)
+        times = sample['times'].unsqueeze(0).to(device)
         lbl   = sample['label'].numpy()
 
         # Resize to training resolution (mirrors train_synthetic.py behaviour)
@@ -141,7 +161,7 @@ def validate(model, val_dataset, device, num_classes, log, val_hw=None):
             rgb   = F.interpolate(rgb,   size=val_hw, mode='bilinear', align_corners=False)
             therm = F.interpolate(therm, size=val_hw, mode='bilinear', align_corners=False)
 
-        seg_out = model(rgb, therm)            # [1, C, H, W]
+        seg_out = model(rgb, therm, times=times)  # [1, C, H, W]
 
         # Resize to label shape if needed
         lH, lW = lbl.shape
@@ -161,9 +181,34 @@ def validate(model, val_dataset, device, num_classes, log, val_hw=None):
     cls_str = '  '.join(f'IoU_cls{c}={v:.4f}'
                         for c, v in enumerate(per_cls)
                         if not np.isnan(v))
-    log.info(f'      Val  mIoU = {miou:.4f}  ({cls_str})')
+    log.info(f'      {split_name:<4} mIoU = {miou:.4f}  ({cls_str})')
     model.train()
     return miou
+
+
+def check_val_list(data_dir: str, val_file: str):
+    """
+    Raise ValueError if the fruit validation list is empty or shares samples with the
+    training or test list of data_dir. Selecting on training samples rewards memorising
+    them, and selecting on test samples biases the test score.
+    """
+    def names(path):
+        with open(path) as f:
+            return {line.strip() for line in f if line.strip()}
+
+    val = names(val_file)
+    if not val:
+        raise ValueError(f'The validation list {val_file} is empty.')
+    for split in ('train', 'test'):
+        other  = os.path.join(data_dir, f'{split}.txt')
+        shared = sorted(val & names(other))
+        if shared:
+            raise ValueError(
+                f'{len(shared)} of {len(val)} samples of the validation list {val_file} are also '
+                f'in {other} (for example {shared[0]}). Remove them from one of the two lists, or '
+                f'pass --val-file with a list of other samples. To train without a validation '
+                f'split, remove {os.path.join(data_dir, "val.txt")} and leave out --val-file: the '
+                f'test split then selects best.pth and its score is biased upwards.')
 
 
 # ===========================================================================
@@ -171,12 +216,14 @@ def validate(model, val_dataset, device, num_classes, log, val_hw=None):
 # ===========================================================================
 
 def build_flir_loader(flir_dir: str, num_frames: int, batch_size: int,
-                      num_workers: int, split: str = 'val',
-                      img_h: int = 120, img_w: int = 160) -> DataLoader:
+                      num_workers: int, split: str = 'train',
+                      img_h: int = 120, img_w: int = 160,
+                      thermal_dt: float = 0.1) -> DataLoader:
     """
     Build a DataLoader for FLIR person thermal sequences.
-    We use the val/test split since it's smaller and we only need the
-    thermal appearance (not for supervised training).
+    split='train' reads train.txt and split='val' reads test.txt. Training must use
+    'train': evaluate_privacy.py measures the suppression on test.txt.
+    thermal_dt: seconds between frames, for samples without a Times/ file.
 
     Labels are loaded by the dataset class but ignored in the training loop.
     """
@@ -203,7 +250,7 @@ def build_flir_loader(flir_dir: str, num_frames: int, batch_size: int,
     pre = ThermalSequenceValPre(mean=mean, std=std)
     dataset = ThermalSequenceDataset(
         setting=setting, split_name='val',
-        preprocess=pre, num_frames=num_frames,
+        preprocess=pre, num_frames=num_frames, frame_interval=thermal_dt,
     )
 
     loader = DataLoader(
@@ -229,6 +276,11 @@ def parse_args():
     p.add_argument('--data-dir',
                    default='datasets/HiddenFruits_LowContrast',
                    help='Fruit training dataset directory')
+    p.add_argument('--val-file',      default=None,
+                   help='Fruit validation list that selects best.pth (default: '
+                        '<data-dir>/val.txt if it exists; otherwise the fruit test split '
+                        'selects the checkpoint and a warning is logged). It must not share '
+                        'samples with train.txt or test.txt')
     p.add_argument('--flir-dir',
                    default='datasets/FLIR_ADAS_Person',
                    help='FLIR ADAS Person dataset directory (for privacy frames)')
@@ -238,6 +290,12 @@ def parse_args():
     p.add_argument('--num-frames',    type=int, default=4)
     p.add_argument('--img-h',         type=int, default=120)
     p.add_argument('--img-w',         type=int, default=160)
+    p.add_argument('--thermal-dt',    type=float, default=None,
+                   help='Seconds between stored thermal frames, for samples without a '
+                        'Times/<sample>.npy file (default: the value stored in the --resume '
+                        'checkpoint, otherwise 0.1). The frames of the default --data-dir, the '
+                        'low-contrast set, are 0.5 s apart: pass 0.5 for a copy of it without '
+                        'Times/')
     # ---- Checkpoint ----
     p.add_argument('--resume',        default=None,
                    help='Path to pretrained fruit checkpoint (.pth) to start from')
@@ -261,7 +319,10 @@ def parse_args():
     p.add_argument('--seed',          type=int, default=42)
     p.add_argument('--log-dir',       default=None,
                    help='Override log directory')
-    return p.parse_args()
+    args = p.parse_args()
+    if args.thermal_dt is not None and not args.thermal_dt > 0:
+        p.error('--thermal-dt must be positive')
+    return args
 
 
 # ===========================================================================
@@ -270,6 +331,7 @@ def parse_args():
 
 def main():
     args = parse_args()
+    data_dir_arg = args.data_dir      # as given, for model_config
 
     # ------------------------------------------------------------------
     # Resolve paths
@@ -278,6 +340,16 @@ def main():
         args.data_dir = os.path.join(_HERE, args.data_dir)
     if not os.path.isabs(args.flir_dir):
         args.flir_dir = os.path.join(_HERE, args.flir_dir)
+    if args.val_file is not None:
+        if not os.path.isabs(args.val_file):
+            args.val_file = os.path.join(_HERE, args.val_file)
+        if not os.path.isfile(args.val_file):
+            raise FileNotFoundError(f'--val-file {args.val_file} does not exist')
+    else:
+        default_val = os.path.join(args.data_dir, 'val.txt')
+        args.val_file = default_val if os.path.isfile(default_val) else None
+    if args.val_file is not None:
+        check_val_list(args.data_dir, args.val_file)     # before anything is written
 
     # ------------------------------------------------------------------
     # Device & reproducibility
@@ -304,6 +376,45 @@ def main():
         log.info(f'TensorBoard logs → {os.path.join(log_dir, "tb")}')
 
     # ------------------------------------------------------------------
+    # Build model (before the datasets, which need its thermal_dt)
+    # ------------------------------------------------------------------
+    t0 = time.time()
+    if args.resume:
+        log.info(f'  Loading checkpoint: {args.resume}')
+        model, cfg = load_model_for_eval(
+            args.resume, device, passes_times=True, num_classes=2,
+            backbone_type=args.backbone, num_frames=args.num_frames,
+            img_size=(args.img_h, args.img_w), thermal_dt=args.thermal_dt)
+        args.thermal_dt = cfg['thermal_dt']
+        log.info(f'  All weights loaded  (thermal encoder {cfg["thermal_encoder"]}, '
+                 f'temporal PCAF {"on" if cfg["temporal_pcaf"] else "off"})')
+    else:
+        log.info('  No --resume checkpoint given; starting from scratch.')
+        if args.thermal_dt is None:
+            args.thermal_dt = 0.1
+        model = SyntheticModel(
+            num_classes=2,
+            physics_hidden_dim=64,
+            physics_out_dim=64,
+            num_temporal_frames=args.num_frames,
+            decoder_dim=128,
+            pcaf_num_heads=4,
+            img_size=(args.img_h, args.img_w),
+            backbone_type=args.backbone,
+            temporal_pcaf=False,
+            w_contrast=0.0,
+            thermal_dt=args.thermal_dt,
+        ).to(device)
+    # Stored in every checkpoint, so that evaluate_privacy.py can rebuild the model. The
+    # split that selects best.pth is added below
+    ckpt_meta = {'model_config': {**model.model_config, 'data': data_dir_arg,
+                                  'num_frames': args.num_frames}}
+    log.info(f'  Model built in {time.time() - t0:.1f}s')
+    total_params = sum(p.numel() for p in model.parameters()) / 1e6
+    log.info(f'  Total params: {total_params:.2f}M')
+    log.info('')
+
+    # ------------------------------------------------------------------
     # Fruit dataset
     # ------------------------------------------------------------------
     mean = [0.485, 0.456, 0.406]
@@ -322,6 +433,9 @@ def main():
         'eval_source':    os.path.join(args.data_dir, 'test.txt'),
         'class_names':    ['background', 'fruit'],
     }
+    selection_file = args.val_file or fruit_setting['eval_source']
+    ckpt_meta['selection_split'] = 'val' if args.val_file else 'test'
+    ckpt_meta['selection_file']  = selection_file
 
     train_pre = ThermalSequenceTrainPre(
         crop_h=args.img_h, crop_w=args.img_w, mean=mean, std=std
@@ -330,12 +444,19 @@ def main():
 
     train_dataset = ThermalSequenceDataset(
         setting=fruit_setting, split_name='train',
-        preprocess=train_pre, num_frames=args.num_frames,
+        preprocess=train_pre, num_frames=args.num_frames, frame_interval=args.thermal_dt,
     )
-    val_dataset = ThermalSequenceDataset(
-        setting=fruit_setting, split_name='val',
-        preprocess=val_pre, num_frames=args.num_frames,
-    )
+
+    def _eval_dataset(source):
+        return ThermalSequenceDataset(
+            setting={**fruit_setting, 'eval_source': source}, split_name='val',
+            preprocess=val_pre, num_frames=args.num_frames, frame_interval=args.thermal_dt,
+        )
+
+    # val_dataset selects best.pth. test_dataset is scored once at the end, or is None
+    # when there is no validation split and the test split does the selecting.
+    val_dataset  = _eval_dataset(selection_file)
+    test_dataset = _eval_dataset(fruit_setting['eval_source']) if args.val_file else None
 
     train_loader = DataLoader(
         train_dataset,
@@ -354,9 +475,10 @@ def main():
         num_frames=args.num_frames,
         batch_size=args.batch_size,
         num_workers=args.num_workers,
-        split='val',
+        split='train',
         img_h=args.img_h,
         img_w=args.img_w,
+        thermal_dt=args.thermal_dt,
     )
 
     # ------------------------------------------------------------------
@@ -367,58 +489,22 @@ def main():
     log.info(f'  Device:         {device}')
     log.info(f'  Backbone:       {args.backbone}')
     log.info(f'  Fruit data:     {args.data_dir}')
-    log.info(f'  FLIR person:    {args.flir_dir}  ({len(flir_dataset)} privacy frames)')
+    log.info(f'  FLIR person:    {args.flir_dir}  ({len(flir_dataset)} privacy sequences from train.txt)')
     log.info(f'  Privacy lambda: {args.privacy_lambda}')
     log.info(f'  Stage 2 epochs: {args.stage2_epochs}')
-    log.info(f'  Train samples:  {len(train_dataset)}  Val samples: {len(val_dataset)}')
+    log.info(f'  Train samples:  {len(train_dataset)}  Val samples: {len(val_dataset)}'
+             + (f'  Test samples: {len(test_dataset)}' if test_dataset is not None else ''))
+    if test_dataset is None:
+        log.info(f'  WARNING: no validation split ({os.path.join(args.data_dir, "val.txt")} not '
+                 f'found, --val-file not given): the fruit test split selects best.pth, so its '
+                 f'score is optimistically biased.')
+    else:
+        log.info(f'  Selection:      best.pth by fruit mIoU on {args.val_file}; test split scored '
+                 f'once at the end')
     log.info(f'  Resume from:    {args.resume}')
+    log.info(f'  Thermal dt:     {args.thermal_dt} s (for samples without Times/)')
     log.info(f'  Log dir:        {log_dir}')
     log.info('=' * 65)
-
-    # ------------------------------------------------------------------
-    # Build model
-    # ------------------------------------------------------------------
-    log.info('  Building model...')
-    t0 = time.time()
-    model = SyntheticModel(
-        num_classes=2,
-        physics_hidden_dim=64,
-        physics_out_dim=64,
-        num_temporal_frames=args.num_frames,
-        decoder_dim=128,
-        pcaf_num_heads=4,
-        img_size=(args.img_h, args.img_w),
-        backbone_type=args.backbone,
-        temporal_pcaf=False,
-        w_contrast=0.0,
-    ).to(device)
-    log.info(f'  Model built in {time.time() - t0:.1f}s')
-    total_params = sum(p.numel() for p in model.parameters()) / 1e6
-    log.info(f'  Total params: {total_params:.2f}M')
-
-    # ------------------------------------------------------------------
-    # Load pretrained fruit checkpoint
-    # ------------------------------------------------------------------
-    if args.resume:
-        log.info(f'  Loading checkpoint: {args.resume}')
-        ckpt = torch.load(args.resume, map_location=device)
-        # Support both 'model_state' and bare state_dict
-        if isinstance(ckpt, dict) and 'model_state' in ckpt:
-            state = ckpt['model_state']
-        elif isinstance(ckpt, dict) and 'model' in ckpt:
-            state = ckpt['model']
-        else:
-            state = ckpt
-        # Strip DDP 'module.' prefix if present
-        state = {k.replace('module.', ''): v for k, v in state.items()}
-        missing, unexpected = model.load_state_dict(state, strict=False)
-        log.info(f'  Loaded  (missing={len(missing)}, unexpected={len(unexpected)})')
-        if missing:
-            log.info(f'  Missing keys (kept random): {missing[:5]}'
-                     f'{"..." if len(missing) > 5 else ""}')
-    else:
-        log.info('  No --resume checkpoint given; starting from scratch.')
-    log.info('')
 
     # ------------------------------------------------------------------
     # Stage 2: Privacy-aware joint fine-tuning
@@ -439,6 +525,7 @@ def main():
 
     best_miou   = 0.0
     best_epoch  = 0
+    best_path   = os.path.join(ckpt_dir, 'best.pth')
     flir_iter   = iter(flir_loader)   # cycle through FLIR privacy frames
 
     model.train()
@@ -456,6 +543,7 @@ def main():
             therm_seq = batch['thermal_seq'].to(device, non_blocking=True)
             label     = batch['label'].to(device, non_blocking=True)
             T_amb_b   = batch['T_amb'].to(device, non_blocking=True)
+            times     = batch['times'].to(device, non_blocking=True)
             count_gt  = batch['count_gt'].to(device, non_blocking=True)
             count_gt_in = count_gt if (count_gt >= 0).all() else None
 
@@ -465,6 +553,7 @@ def main():
                 label=label,
                 count_gt=count_gt_in,
                 T_amb=T_amb_b.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1),
+                times=times,
             )
 
             # ---- FLIR person batch (privacy regularization) ----
@@ -477,6 +566,7 @@ def main():
 
             flir_rgb   = flir_batch['data'].to(device, non_blocking=True)
             flir_therm = flir_batch['thermal_seq'].to(device, non_blocking=True)
+            flir_times = flir_batch['times'].to(device, non_blocking=True)
 
             # Resize FLIR frames to match model img_size if needed
             if flir_rgb.shape[-2:] != (args.img_h, args.img_w):
@@ -496,7 +586,7 @@ def main():
             # the BatchNorm running means/vars that belong to the fruit domain.
             # model.eval() disables BN stat tracking; gradients still flow.
             model.eval()
-            flir_logits = model(flir_rgb, flir_therm)   # [B, C, H, W]
+            flir_logits = model(flir_rgb, flir_therm, times=flir_times)   # [B, C, H, W]
             model.train()
 
             # Entropy-maximization privacy loss
@@ -548,12 +638,12 @@ def main():
             if miou > best_miou:
                 best_miou  = miou
                 best_epoch = epoch
-                best_path  = os.path.join(ckpt_dir, 'best.pth')
                 torch.save({
                     'epoch':        epoch,
                     'miou':         best_miou,
                     'privacy_lambda': args.privacy_lambda,
                     'model_state':  model.state_dict(),
+                    **ckpt_meta,
                 }, best_path)
                 log.info(f'      *** New best fruit mIoU={best_miou:.4f}  '
                          f'saved → {best_path}')
@@ -567,8 +657,27 @@ def main():
                 'opt_state':     optimizer.state_dict(),
                 'best_miou':     best_miou,
                 'privacy_lambda': args.privacy_lambda,
+                **ckpt_meta,
             }, ckpt_path)
             log.info(f'      Saved checkpoint → {ckpt_path}')
+
+    # ------------------------------------------------------------------
+    # Test score of the selected checkpoint (only with a validation split)
+    # ------------------------------------------------------------------
+    test_miou = None
+    if test_dataset is not None:
+        if best_epoch == 0:
+            log.info('  WARNING: no checkpoint was selected on the validation split, '
+                     'so the test split was not scored.')
+        else:
+            log.info(f'--- Fruit test split, checkpoint of epoch {best_epoch} ---')
+            model.load_state_dict(torch.load(best_path, map_location=device)['model_state'])
+            test_miou = validate(
+                model, test_dataset, device, 2, log,
+                val_hw=(args.img_h, args.img_w), split_name='Test',
+            )
+            if tb:
+                tb.add_scalar('test/fruit_mIoU', test_miou, best_epoch)
 
     # ------------------------------------------------------------------
     # Final summary
@@ -578,8 +687,11 @@ def main():
     log.info('  Privacy-Suppression Training Complete')
     log.info(f'  Stage 2 epochs:  {args.stage2_epochs}')
     log.info(f'  Privacy lambda:  {args.privacy_lambda}')
-    log.info(f'  Best fruit mIoU: {best_miou:.4f}  @ epoch {best_epoch}')
-    log.info(f'  Best checkpoint: {os.path.join(ckpt_dir, "best.pth")}')
+    log.info(f'  Best fruit mIoU: {best_miou:.4f}  @ epoch {best_epoch}  '
+             f'({"validation" if test_dataset is not None else "test"} split)')
+    if test_miou is not None:
+        log.info(f'  Test fruit mIoU: {test_miou:.4f}')
+    log.info(f'  Best checkpoint: {best_path}')
     log.info(f'  Logs saved to:   {log_dir}')
     log.info('=' * 65)
     log.info('')
