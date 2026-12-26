@@ -7,7 +7,8 @@ Metrics computed:
     - mIoU  (standard semantic segmentation metric)
     - mAcc  (mean per-class accuracy)
     - Structure measure S_alpha  (spatial structural similarity)
-    - Weighted F-measure F_beta^w
+    - Weighted F-measure F_beta^w  (images without an object are left out: it is
+      undefined there. The log says how many)
     Pixels with the ignore label (config.background, 255) are left out of all of them.
 
   Counting:
@@ -248,6 +249,10 @@ def weighted_f_measure(pred: np.ndarray, gt: np.ndarray, beta2: float = 1.0,
 
     valid: [H, W] bool, True where the pixel is labelled (default: everywhere). The other
     pixels enter none of the sums; for the distance weights they count as outside the object.
+
+    The measure is undefined for an image without an object (recall is 0/0). The value
+    returned then, 1 if any pixel is predicted as background, is no score: main() leaves
+    such images out of the mean.
     """
     gt   = gt.astype(np.float32)
     pred = pred.astype(np.float32)
@@ -378,6 +383,7 @@ def main():
     n_correct    = 0
     s_scores     = []
     f_scores     = []
+    n_no_object  = 0      # images left out of f_scores because they show no object
     pred_counts  = []
     gt_counts    = []
     latencies    = []
@@ -435,7 +441,10 @@ def main():
             pred_bin = (pred_cls > 0).astype(np.float32)
             if valid.any():
                 s_scores.append(structure_measure(pred_bin, gt_bin, valid=valid))
-                f_scores.append(weighted_f_measure(pred_bin, gt_bin, valid=valid))
+                if gt_bin.any():
+                    f_scores.append(weighted_f_measure(pred_bin, gt_bin, valid=valid))
+                else:
+                    n_no_object += 1
             else:
                 logger.warning(f'  {fn}: no labelled pixel, left out of the S and F scores')
 
@@ -458,7 +467,7 @@ def main():
     # mean_pixel_acc is the mean per-class accuracy (mAcc).
     class_iou, mean_iou, _, _, mean_acc, _ = compute_score(conf_mat, n_correct, n_labeled)
     mean_s    = np.mean(s_scores)
-    mean_f    = np.mean(f_scores)
+    mean_f    = np.mean(f_scores) if f_scores else float('nan')
     count_err = count_mae(np.array(pred_counts), np.array(gt_counts))
     avg_lat   = np.mean(latencies) if latencies else 0.0
 
@@ -469,6 +478,9 @@ def main():
     logger.info(f'  mAcc  (segmentation):     {mean_acc:.4f}')
     logger.info(f'  S_α   (structure):        {mean_s:.4f}')
     logger.info(f'  F_β^w (weighted F):       {mean_f:.4f}')
+    if n_no_object:
+        logger.info(f'    F_β^w is the mean over {len(f_scores)} images; {n_no_object} without '
+                    f'an object left out (it is undefined there)')
     logger.info(f'  Count MAE:                {count_err:.2f}')
     logger.info(f'  Avg latency:              {avg_lat:.1f} ms/frame')
     logger.info('-' * 60)

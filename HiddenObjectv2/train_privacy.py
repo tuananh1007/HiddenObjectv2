@@ -23,6 +23,8 @@ Starting from a pretrained fruit checkpoint (--resume), so Stage 1 is skipped. T
 is rebuilt from the settings stored in that checkpoint (thermal encoder, temporal PCAF,
 ...) and every weight has to fit; otherwise the script stops. For a checkpoint without
 stored settings, --backbone, --num-frames, --img-h and --img-w describe the model.
+Without --resume a new model is trained, whose vmamba_* backbone starts from its ImageNet
+weights, or from random weights with --random-backbone.
 
 The person frames come from <flir-dir>/train.txt. evaluate_privacy.py scores
 <flir-dir>/test.txt, so the suppression is measured on frames that were not trained
@@ -50,6 +52,7 @@ Reference:
 """
 
 import os
+import shlex
 import sys
 import time
 import argparse
@@ -287,6 +290,11 @@ def parse_args():
     # ---- Model ----
     p.add_argument('--backbone',      default='vmamba_tiny',
                    choices=['stub', 'vmamba_tiny', 'vmamba_small'])
+    p.add_argument('--random-backbone', action='store_true',
+                   help='Start a vmamba_* backbone from random weights. Without this flag its '
+                        'ImageNet weights are loaded, and a file that is missing or does not '
+                        'fit is an error (the stub has no pretrained weights). Not allowed with '
+                        '--resume, which takes all weights from the checkpoint')
     p.add_argument('--num-frames',    type=int, default=4)
     p.add_argument('--img-h',         type=int, default=120)
     p.add_argument('--img-w',         type=int, default=160)
@@ -322,6 +330,9 @@ def parse_args():
     args = p.parse_args()
     if args.thermal_dt is not None and not args.thermal_dt > 0:
         p.error('--thermal-dt must be positive')
+    if args.random_backbone and args.resume:
+        p.error('--random-backbone cannot be combined with --resume: all weights come from the '
+                'checkpoint')
     return args
 
 
@@ -404,6 +415,7 @@ def main():
             temporal_pcaf=False,
             w_contrast=0.0,
             thermal_dt=args.thermal_dt,
+            pretrained_backbone=not args.random_backbone,
         ).to(device)
     # Stored in every checkpoint, so that evaluate_privacy.py can rebuild the model. The
     # split that selects best.pth is added below
@@ -487,7 +499,9 @@ def main():
     log.info('=' * 65)
     log.info('  HiddenObject — Privacy-Suppression Training')
     log.info(f'  Device:         {device}')
-    log.info(f'  Backbone:       {args.backbone}')
+    log.info(f'  Backbone:       {args.backbone}'
+             + ('  (random weights: --random-backbone)'
+                if args.random_backbone and args.backbone != 'stub' else ''))
     log.info(f'  Fruit data:     {args.data_dir}')
     log.info(f'  FLIR person:    {args.flir_dir}  ({len(flir_dataset)} privacy sequences from train.txt)')
     log.info(f'  Privacy lambda: {args.privacy_lambda}')
@@ -694,16 +708,17 @@ def main():
     log.info(f'  Best checkpoint: {best_path}')
     log.info(f'  Logs saved to:   {log_dir}')
     log.info('=' * 65)
-    log.info('')
-    log.info('Next step: evaluate FLIR person mIoU on the privacy checkpoint.')
-    log.info('  python tools/train_synthetic.py --backbone vmamba_tiny \\')
-    log.info(f'    --data-dir datasets/FLIR_ADAS_Person \\')
-    log.info(f'    --test-file datasets/FLIR_ADAS_Person/test.txt \\')
-    log.info(f'    --stage1-epochs 0 --stage2-epochs 0 \\')
-    log.info(f'    ... (use eval_flir_detailed.py instead)')
-    log.info('')
-    log.info('Or run evaluate_privacy.py (zero-shot person eval on best.pth):')
-    log.info(f'  python evaluate_privacy.py --ckpt {os.path.join(ckpt_dir, "best.pth")}')
+    if best_epoch:
+        # Absolute paths: the command runs from any folder
+        path = lambda p: shlex.quote(os.path.abspath(p))
+        log.info('')
+        log.info('Next step: score best.pth on the FLIR person and the fruit test split.')
+        log.info(f'  python {path(os.path.join(_HERE, "evaluate_privacy.py"))} \\')
+        log.info(f'    --ckpt {path(best_path)} \\')
+        log.info(f'    --flir-dir {path(args.flir_dir)} \\')
+        log.info(f'    --fruit-dir {path(args.data_dir)} \\')
+        log.info(f'    --backbone {args.backbone} --num-frames {args.num_frames} '
+                 f'--img-h {args.img_h} --img-w {args.img_w}')
 
     if tb:
         tb.close()

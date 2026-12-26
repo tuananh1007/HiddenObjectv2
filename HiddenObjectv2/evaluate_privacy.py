@@ -49,7 +49,8 @@ def parse_args():
     p.add_argument('--ckpt',       required=True)
     p.add_argument('--flir-dir',   default='datasets/FLIR_ADAS_Person')
     p.add_argument('--fruit-dir',  default='datasets/HiddenFruits_LowContrast')
-    p.add_argument('--backbone',   default='vmamba_tiny')
+    p.add_argument('--backbone',   default='vmamba_tiny',
+                   choices=['stub', 'vmamba_tiny', 'vmamba_small'])
     p.add_argument('--num-frames', type=int, default=4)
     p.add_argument('--img-h',      type=int, default=120)
     p.add_argument('--img-w',      type=int, default=160)

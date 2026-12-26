@@ -17,7 +17,13 @@ Splits, as in train_synthetic.py: <data-dir>/train.txt, val.txt (optional) and t
   With a validation file (--val-file, or <data-dir>/val.txt if it exists), best.pth is the
   checkpoint with the highest validation mIoU, and it is scored once on the test file after
   training ("Test mIoU"). Without one, the test file selects the checkpoint, as in earlier
-  versions; the reported score is then biased upwards and a warning says so.
+  versions; the reported score is then biased upwards and a warning says so. --val-file none
+  asks for that although <data-dir>/val.txt exists. A validation file that shares samples
+  with train.txt or test.txt is refused.
+
+Image size: training uses random crops of --img-h x --img-w, taken after rescaling the image
+  by 0.75, 1 or 1.25; a smaller image is filled up by reflection. Validation and test use the
+  whole image at its own size.
 
 Usage:
     # U-Net on occluded-RGB dataset
@@ -65,6 +71,7 @@ from dataloader.thermal_sequence_dataset import (
     ThermalSequenceTrainPre,
     ThermalSequenceValPre,
 )
+from engine.splits import check_val_list
 
 try:
     from tensorboardX import SummaryWriter
@@ -420,15 +427,13 @@ def _build_datasets(data_dir, num_frames, img_h, img_w, batch_size, num_workers,
         'eval_source':    os.path.join(data_dir, 'test.txt'),
         'class_names':    ['background', 'fruit'],
     }
-    train_pre = ThermalSequenceTrainPre(mean=mean, std=std)
+    train_pre = ThermalSequenceTrainPre(crop_h=img_h, crop_w=img_w, mean=mean, std=std)
     val_pre   = ThermalSequenceValPre(mean=mean, std=std)
     train_ds  = ThermalSequenceDataset(setting, 'train', train_pre, num_frames)
     test_ds   = ThermalSequenceDataset(setting, 'val',   val_pre,   num_frames)
     if val_file:
         val_ds = ThermalSequenceDataset({**setting, 'eval_source': val_file}, 'val',
                                         val_pre, num_frames)
-        if len(val_ds) == 0:
-            raise ValueError(f'Validation split {val_file} is empty')
     else:
         val_ds, test_ds = test_ds, None
     loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,
@@ -454,8 +459,11 @@ def main():
     parser.add_argument('--weight-decay', type=float, default=1e-2)
     parser.add_argument('--num-frames',  type=int, default=4,
                         help='Thermal frames (used by dataloader; not fed to model)')
-    parser.add_argument('--img-h',       type=int, default=120)
-    parser.add_argument('--img-w',       type=int, default=160)
+    parser.add_argument('--img-h',       type=int, default=120,
+                        help='Height of the training crops (default: 120). Validation and test '
+                             'use the whole image at its own size')
+    parser.add_argument('--img-w',       type=int, default=160,
+                        help='Width of the training crops (default: 160)')
     parser.add_argument('--val-every',   type=int, default=5)
     parser.add_argument('--ckpt-every',  type=int, default=10)
     parser.add_argument('--num-workers', type=int, default=2)
@@ -464,18 +472,28 @@ def main():
     parser.add_argument('--val-file',    default=None,
                         help='Validation split file that selects best.pth (default: '
                              '<data-dir>/val.txt if it exists; otherwise the test split '
-                             'selects the checkpoint and a warning is logged)')
+                             'selects the checkpoint and a warning is logged). It must share '
+                             'no sample with train.txt or test.txt. none: do not use '
+                             '<data-dir>/val.txt')
     args = parser.parse_args()
 
     if not os.path.isabs(args.data_dir):
         args.data_dir = os.path.join(_ROOT, args.data_dir)
+    no_val_file = args.val_file == 'none'        # do not use <data-dir>/val.txt
+    if no_val_file:
+        args.val_file = None
     if args.val_file and not os.path.isabs(args.val_file):
         args.val_file = os.path.join(_ROOT, args.val_file)
     if args.val_file and not os.path.isfile(args.val_file):
         parser.error(f'--val-file {args.val_file} does not exist')
     default_val = os.path.join(args.data_dir, 'val.txt')
-    if args.val_file is None and os.path.isfile(default_val):
+    if args.val_file is None and not no_val_file and os.path.isfile(default_val):
         args.val_file = default_val
+    if args.val_file:                            # before anything is written
+        check_val_list(
+            args.val_file, [os.path.join(args.data_dir, f'{s}.txt') for s in ('train', 'test')],
+            'To train without a validation split, pass --val-file none: the test split then '
+            'selects best.pth and its score is biased upwards.')
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -523,16 +541,15 @@ def main():
     log.info(f'  Train/Val    : {len(loader.dataset)}/{len(val_ds)}'
              + (f'  Test: {len(test_ds)}' if test_ds is not None else ''))
     if test_ds is None:
-        log.info(f'  WARNING: no validation split ({default_val} not found, --val-file not '
-                 f'given): the test split selects best.pth, so its score is optimistically '
-                 f'biased.')
+        reason = ('--val-file none' if no_val_file else
+                  f'{default_val} not found, --val-file not given')
+        log.info(f'  WARNING: no validation split ({reason}): the test split selects '
+                 f'best.pth, so its score is optimistically biased.')
     else:
         # tools/aggregate_ijcv_results.py recognises a run with a validation split by this line
         log.info(f'  Selection:    best.pth by mIoU on {args.val_file}; test split scored once at the end')
-        for name, other in (('train', loader.dataset), ('test', test_ds)):
-            shared = len(set(val_ds.file_names) & set(other.file_names))
-            if shared:
-                log.info(f'  WARNING: {shared} validation sample(s) are also in the {name} split.')
+    log.info(f'  Image size   : training crops {args.img_h}x{args.img_w}; validation and test at '
+             f'the size of the images')
     log.info(f'  Batch size   : {args.batch_size}  Iters/epoch: {len(loader)}')
     log.info(f'  Epochs       : {args.epochs}')
     log.info(f'  Log dir      : {log_dir}')

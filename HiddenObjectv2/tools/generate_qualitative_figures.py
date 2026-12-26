@@ -10,6 +10,9 @@ Scenarios:
   3. FLIR Person — cross-material generalization
   4. CART — domain boundary success
 
+Pixels labelled 255 are not labelled: they are gray in the ground truth and prediction
+panels, so that they read neither as background nor as a wrong detection.
+
 Usage (from Code/HiddenObjectv2/):
     python tools/generate_qualitative_figures.py
 """
@@ -41,6 +44,7 @@ from dataloader.thermal_sequence_dataset import (
     ThermalSequenceDataset, ThermalSequenceValPre,
 )
 from tools.inspect_checkpoint import load_model_for_eval
+from tools.metrics import IGNORE_LABEL
 
 OUT_DIR = os.path.join(_ROOT, '..', '..', 'Docs', 'IJCV_SI_HiddenObjects', 'figures')
 
@@ -141,14 +145,17 @@ def thermal_to_display(thermal_seq):
     return frame_norm
 
 
-def overlay_mask(rgb_img, mask, color, alpha=0.45):
-    """Overlay a binary mask on an RGB image."""
+def overlay_mask(rgb_img, mask, color, label, alpha=0.45):
+    """Overlay a mask (non-zero = object) on an RGB image. The mask is not shown where
+    label is IGNORE_LABEL; those pixels are blended with gray instead."""
+    ignored = label == IGNORE_LABEL
     out = rgb_img.astype(np.float32).copy()
     color_rgb = np.array(color[:3], dtype=np.float32)
     for c in range(3):
-        out[:, :, c] = np.where(mask > 0,
+        out[:, :, c] = np.where((mask > 0) & ~ignored,
                                 out[:, :, c] * (1 - alpha) + color_rgb[c] * 255 * alpha,
                                 out[:, :, c])
+    out[ignored] = out[ignored] * 0.3 + 128 * 0.7
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
@@ -205,12 +212,11 @@ def generate_kfuji_figure(device):
         pred = predict(model, sample, device)
         rgb = denorm_rgb(sample['data'])
         therm = thermal_to_display(sample['thermal_seq'])
-        gt = sample['label'].numpy().astype(np.float32)
-        gt[gt == 255] = 0
+        gt = sample['label'].numpy()
 
         # Overlay prediction on RGB
-        pred_overlay = overlay_mask(rgb, pred, [1.0, 0.2, 0.2])
-        gt_overlay = overlay_mask(rgb, gt, [0.2, 1.0, 0.2])
+        pred_overlay = overlay_mask(rgb, pred, [1.0, 0.2, 0.2], gt)
+        gt_overlay = overlay_mask(rgb, gt, [0.2, 1.0, 0.2], gt)
 
         rows.append([rgb, therm, gt_overlay, pred_overlay])
         row_labels.append(sample['fn'][:12])
@@ -252,16 +258,15 @@ def generate_occlusion_figure(device):
         pred_unet = predict(unet_model, sample, device, is_rgb_only=True)
         rgb = denorm_rgb(sample['data'])
         therm = thermal_to_display(sample['thermal_seq'])
-        gt = sample['label'].numpy().astype(np.float32)
-        gt[gt == 255] = 0
+        gt = sample['label'].numpy()
 
-        gt_overlay   = overlay_mask(rgb, gt, [0.2, 1.0, 0.2])
-        unet_overlay = overlay_mask(rgb, pred_unet, [1.0, 0.6, 0.0])  # orange
-        phys_overlay = overlay_mask(rgb, pred_phys, [1.0, 0.2, 0.2])  # red
+        gt_overlay   = overlay_mask(rgb, gt, [0.2, 1.0, 0.2], gt)
+        unet_overlay = overlay_mask(rgb, pred_unet, [1.0, 0.6, 0.0], gt)  # orange
+        phys_overlay = overlay_mask(rgb, pred_phys, [1.0, 0.2, 0.2], gt)  # red
 
         if dlv3_model is not None:
             pred_dlv3 = predict(dlv3_model, sample, device, is_rgb_only=True)
-            dlv3_overlay = overlay_mask(rgb, pred_dlv3, [0.8, 0.4, 0.0])  # dark orange
+            dlv3_overlay = overlay_mask(rgb, pred_dlv3, [0.8, 0.4, 0.0], gt)  # dark orange
             rows.append([rgb, therm, gt_overlay, unet_overlay, dlv3_overlay, phys_overlay])
         else:
             rows.append([rgb, therm, gt_overlay, unet_overlay, phys_overlay])
@@ -319,21 +324,20 @@ def generate_flir_figure(device):
         pred_vmamba = predict(vmamba_person, sample, device)
         rgb = denorm_rgb(sample['data'])
         therm = thermal_to_display(sample['thermal_seq'])
-        gt = sample['label'].numpy().astype(np.float32)
-        gt[gt == 255] = 0
+        gt = sample['label'].numpy()
 
-        gt_overlay     = overlay_mask(rgb, gt, [0.2, 1.0, 0.2])
-        vmamba_overlay = overlay_mask(rgb, pred_vmamba, [1.0, 0.2, 0.2])  # red
+        gt_overlay     = overlay_mask(rgb, gt, [0.2, 1.0, 0.2], gt)
+        vmamba_overlay = overlay_mask(rgb, pred_vmamba, [1.0, 0.2, 0.2], gt)  # red
 
         row = [rgb, therm, gt_overlay]
         if stub_person is not None:
             pred_stub = predict(stub_person, ds_stub[idx], device)
-            stub_overlay = overlay_mask(rgb, pred_stub, [1.0, 0.6, 0.0])  # orange
+            stub_overlay = overlay_mask(rgb, pred_stub, [1.0, 0.6, 0.0], gt)  # orange
             row.append(stub_overlay)
         row.append(vmamba_overlay)
         if vmamba_xmat is not None:
             pred_xmat = predict(vmamba_xmat, ds_xmat[idx], device)
-            xmat_overlay = overlay_mask(rgb, pred_xmat, [0.4, 0.4, 1.0])  # blue
+            xmat_overlay = overlay_mask(rgb, pred_xmat, [0.4, 0.4, 1.0], gt)  # blue
             row.append(xmat_overlay)
 
         rows.append(row)
@@ -371,11 +375,10 @@ def generate_cart_figure(device):
         pred = predict(model, sample, device)
         rgb = denorm_rgb(sample['data'])
         therm = thermal_to_display(sample['thermal_seq'])
-        gt = sample['label'].numpy().astype(np.float32)
-        gt[gt == 255] = 0
+        gt = sample['label'].numpy()
 
-        pred_overlay = overlay_mask(rgb, pred, [1.0, 0.2, 0.2])
-        gt_overlay = overlay_mask(rgb, gt, [0.2, 1.0, 0.2])
+        pred_overlay = overlay_mask(rgb, pred, [1.0, 0.2, 0.2], gt)
+        gt_overlay = overlay_mask(rgb, gt, [0.2, 1.0, 0.2], gt)
 
         rows.append([rgb, therm, gt_overlay, pred_overlay])
         row_labels.append(sample['fn'][:16])

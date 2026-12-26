@@ -41,7 +41,7 @@ def load_pretrained_weights(module, path, key='model', new_prefixes=(), unused_p
             f'The pretrained backbone weights {path} cannot be loaded: {why}\n'
             f'See "Download the VMamba ImageNet weights" in the top-level README. To train from '
             f'random weights on purpose, pass --random-backbone to tools/train_synthetic.py or '
-            f'--random_backbone to train.py.')
+            f'train_privacy.py, or --random_backbone to train.py or v1_train.py.')
 
     if not os.path.isfile(path):
         fail('the file does not exist.')

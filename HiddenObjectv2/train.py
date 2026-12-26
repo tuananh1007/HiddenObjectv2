@@ -22,6 +22,13 @@ Frame times:
     Read from the dataset's Times/<sample>.npy (seconds) where it exists, otherwise
     frames are config.thermal_dt apart. They are passed to the encoder and the PDE loss.
 
+Selection of the best epoch:
+    With a validation list (config.val_source, by default <dataset>/val.txt if it exists) the
+    best epoch is the one with the highest mIoU on it, and its checkpoint is scored once on
+    config.eval_source after training ("Test mIoU"). A validation list that shares samples
+    with config.train_source or config.eval_source is refused. Without one, config.eval_source
+    selects the epoch, so the reported score is biased upwards, and a warning says so.
+
 Success criteria:
     - Fewer missed fruits vs. RGB-only baseline.
     - Real-time on Jetson Orin (≤ 200% latency overhead).
@@ -41,11 +48,14 @@ Usage:
 
 import os
 import os.path as osp
+import random
 import sys
 import time
 import argparse
+from easydict import EasyDict
 from tqdm import tqdm
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.distributed as dist
@@ -56,13 +66,14 @@ _HERE = osp.dirname(osp.abspath(__file__))
 sys.path.insert(0, _HERE)
 
 from configs.config_hiddenfruits import config
-from models.builder import HiddenObjectsTask2
+from models.builder import HiddenObjectsTask2, sync_batchnorm
 from dataloader.thermal_sequence_dataset import (
     get_train_loader, get_val_loader, ThermalSequenceDataset, ThermalSequenceValPre,
 )
 
 from engine.engine import Engine
 from engine.logger import get_logger
+from engine.splits import check_val_list
 from utils.lr_policy import WarmUpPolyLR
 from utils.pyt_utils import all_reduce_tensor, ensure_dir, link_file, parse_devices
 from utils.metric import hist_info, compute_score
@@ -197,6 +208,8 @@ with Engine(custom_parser=parser) as engine:
     cudnn.benchmark = True
     seed = config.seed + (engine.local_rank if engine.distributed else 0)
     torch.manual_seed(seed)
+    np.random.seed(seed)        # the augmentation draws from NumPy
+    random.seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed(seed)
 
@@ -208,7 +221,24 @@ with Engine(custom_parser=parser) as engine:
     train_loader, train_sampler = get_train_loader(
         engine, config, num_frames=config.num_temporal_frames
     )
-    _, val_dataset = get_val_loader(config, num_frames=config.num_temporal_frames)
+    # val_dataset selects the best epoch. test_dataset is scored once at the end, or is None
+    # without a validation list: then the test list does the selecting.
+    val_source = getattr(config, 'val_source', None)
+    if val_source:
+        check_val_list(
+            val_source, (config.train_source, config.eval_source),
+            'To train without a validation list, set val_source = None in the config: '
+            'eval_source then selects the best epoch and its score is biased upwards.')
+        _, val_dataset = get_val_loader(EasyDict({**config, 'eval_source': val_source}),
+                                        num_frames=config.num_temporal_frames)
+        _, test_dataset = get_val_loader(config, num_frames=config.num_temporal_frames)
+        logger.info(f'Selection: best epoch by mIoU on {val_source}; {config.eval_source} is '
+                    f'scored once at the end.')
+    else:
+        _, val_dataset = get_val_loader(config, num_frames=config.num_temporal_frames)
+        test_dataset = None
+        logger.warning(f'No validation list (val_source in the config): {config.eval_source} '
+                       f'selects the best epoch, so its score is optimistically biased.')
 
     # An epoch cannot draw more batches than the loader provides (it drops the last
     # incomplete batch). config.niters_per_epoch is num_train_imgs // batch_size + 1,
@@ -245,25 +275,28 @@ with Engine(custom_parser=parser) as engine:
         reduction='mean', ignore_index=config.background
     )
 
+    sync_bn = bool(getattr(config, 'sync_bn', False)) and engine.distributed
     if engine.distributed:
-        norm_layer = nn.SyncBatchNorm
         logger.info(
             f'{engine.world_size} processes: config.batch_size={config.batch_size} is the batch '
             f'size of each process (effective batch size '
             f'{config.batch_size * engine.world_size}), and BatchNorm statistics are computed '
-            f'per process: SyncBatchNorm is selected but no layer of the model uses it.')
-    else:
-        norm_layer = nn.BatchNorm2d
+            + ('over all processes (sync_bn = True).' if sync_bn else
+               'per process (sync_bn = False in the config).'))
+    elif getattr(config, 'sync_bn', False):
+        logger.info('sync_bn = True in the config has no effect with one process.')
 
     # A resumed run takes every weight from its checkpoint
     model = HiddenObjectsTask2(
-        cfg=config, criterion=criterion, norm_layer=norm_layer,
+        cfg=config, criterion=criterion,
         load_backbone_weights=not (args.random_backbone or engine.continue_state_object),
     )
 
     # -----------------------------------------------------------------------
     # Distributed setup
     # -----------------------------------------------------------------------
+    if sync_bn:
+        model = sync_batchnorm(model)
     if engine.distributed:
         model.cuda()
         model = DistributedDataParallel(
@@ -330,6 +363,7 @@ with Engine(custom_parser=parser) as engine:
     model.train()
     best_mean_iou = 0.0
     best_epoch    = 0
+    best_ckpt     = None      # file of the best epoch
 
     for epoch in range(1, stage1_epochs_to_run + 1):
         if engine.distributed:
@@ -473,6 +507,7 @@ with Engine(custom_parser=parser) as engine:
                 val_dataset, config, device,
             )
             best_epoch = saved_epoch
+            best_ckpt  = osp.realpath(engine.continue_state_object)   # epoch-last.pth is a link
             logger.info(f'[Epoch {saved_epoch}] mIoU of the restored model = '
                         f'{best_mean_iou:.4f}')
 
@@ -593,6 +628,7 @@ with Engine(custom_parser=parser) as engine:
                         os.remove(old_ckpt)
                     best_mean_iou = mean_iou
                     best_epoch    = global_epoch
+                    best_ckpt     = osp.join(config.checkpoint_dir, f'epoch-{best_epoch}.pth')
                 else:
                     cur_ckpt = osp.join(config.checkpoint_dir, f'epoch-{global_epoch}.pth')
                     if osp.exists(cur_ckpt):
@@ -600,14 +636,30 @@ with Engine(custom_parser=parser) as engine:
                     # epoch-last.pth pointed at the file just removed: point it at the
                     # checkpoint that is kept, so that it can be passed to --continue.
                     last_link = osp.join(config.checkpoint_dir, 'epoch-last.pth')
-                    best_ckpt = osp.join(config.checkpoint_dir, f'epoch-{best_epoch}.pth')
-                    if osp.exists(best_ckpt):
-                        link_file(best_ckpt, last_link)
+                    kept_ckpt = osp.join(config.checkpoint_dir, f'epoch-{best_epoch}.pth')
+                    if osp.exists(kept_ckpt):
+                        link_file(kept_ckpt, last_link)
                     elif osp.lexists(last_link):
                         os.remove(last_link)
 
                 model.train()
 
     logger.info(f'Training complete. Best mIoU = {best_mean_iou:.4f} @ epoch {best_epoch}.')
+
+    # -----------------------------------------------------------------------
+    # Test score of the best epoch (only with a validation list)
+    # -----------------------------------------------------------------------
+    if test_dataset is not None and ((not engine.distributed) or engine.local_rank == 0):
+        if best_ckpt is None:
+            logger.warning('No epoch was selected on the validation list, so the test list was '
+                           'not scored.')
+        else:
+            _model.load_state_dict(torch.load(best_ckpt, map_location='cpu')['model'])
+            test_iou = evaluate(_model, test_dataset, config, device)
+            logger.info(f'Test mIoU: {test_iou:.4f}  (checkpoint of epoch {best_epoch}, '
+                        f'{config.eval_source})')
+            if tb:
+                tb.add_scalar('test/mIoU', test_iou, best_epoch)
+
     if tb:
         tb.close()

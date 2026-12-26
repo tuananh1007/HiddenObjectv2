@@ -28,6 +28,10 @@ from v1_eval import SegEvaluator
 from tensorboardX import SummaryWriter
 
 parser = argparse.ArgumentParser()
+parser.add_argument('--random_backbone', action='store_true',
+                    help='Start the backbone from random weights. Without this flag the ImageNet '
+                         'weights of a VMamba backbone are loaded, and a file that is missing or '
+                         'does not fit is an error')
 logger = get_logger()
 
 os.environ['MASTER_PORT'] = '16005'
@@ -83,9 +87,11 @@ with Engine(custom_parser=parser) as engine:
     else:
         BatchNorm2d = nn.BatchNorm2d
     
+    if args.random_backbone:
+        config.pretrained_model = None      # the weights file of the other backbones
     # A resumed run takes every weight from its checkpoint, so it does not need the ImageNet file.
     model=segmodel(cfg=config, criterion=criterion, norm_layer=BatchNorm2d,
-                   load_backbone_weights=not engine.continue_state_object)
+                   load_backbone_weights=not (args.random_backbone or engine.continue_state_object))
     
     # group weight and config optimizer
     base_lr = config.lr

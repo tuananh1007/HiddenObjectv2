@@ -22,7 +22,21 @@ Splits: <data-dir>/train.txt, val.txt (optional) and test.txt.
   best.pth is the checkpoint with the highest validation mIoU, and it is scored
   once on the test file after training ("Test mIoU"). Without one, the test file
   selects the checkpoint, as in earlier versions; the reported score is then
-  biased upwards and a warning says so.
+  biased upwards and a warning says so. --val-file none asks for that although
+  <data-dir>/val.txt exists. A validation file that shares samples with the
+  training or test file is refused.
+
+Image size: training uses random crops of --img-h x --img-w, taken after rescaling
+  the image by 0.75, 1 or 1.25. Validation and test resize the whole image to
+  --img-h x --img-w; the log says so when the images have another size.
+  --count-follows-crop multiply the object count of a training sample by the share
+                       of the object pixels that its crop shows (mirrored objects
+                       in the filled-up border of a small image count too).
+                       Without it, the target is the count of the whole image.
+  --scale-aware-pde    give the physics loss the pixel size of the rescaled
+                       training image, so that alpha is in pixels² per second of
+                       the stored image at every scale. Without it, the pixel
+                       size is 1 at every scale.
 
 Time:
   --thermal-dt S       seconds between frames (default 0.1) for samples without a
@@ -57,6 +71,8 @@ Checkpoint contents (all files):
                  build_model_from_checkpoint().
   time_mode      the --time-mode the model was trained with
   moco_legacy_init  whether --moco-legacy-init was given
+  count_follows_crop, scale_aware_pde  whether these options were given (absent
+                 from files written before they existed: not given)
   best.pth adds  miou, object_iou  (on the split that selected it)
   s1_epoch_*.pth and s2_epoch_*.pth add  stage, opt_state
   s2_epoch_*.pth adds  best_miou, best_epoch
@@ -92,6 +108,7 @@ os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'max_split_size_mb:1280')
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from PIL import Image
 from torch.utils.data import DataLoader
 from torch.cuda.amp import autocast, GradScaler
 import copy
@@ -115,6 +132,7 @@ from dataloader.thermal_sequence_dataset import (
     ThermalSequenceValPre,
     TIME_MODES,
 )
+from engine.splits import check_val_list
 
 try:
     from tensorboardX import SummaryWriter
@@ -382,23 +400,28 @@ class SyntheticModel(nn.Module):
             self.moco_queue_size = moco_queue_size
             self.moco_momentum   = moco_momentum
 
-    def forward_physics_pretrain(self, rgb, thermal_seq, T_amb=None, times=None):
+    def forward_physics_pretrain(self, rgb, thermal_seq, T_amb=None, times=None,
+                                 pixel_size=None):
         """Stage 1: PDE residual only, no labels required.
 
-        times: [B, T] frame times in seconds; None means thermal_dt apart."""
+        times: [B, T] frame times in seconds; None means thermal_dt apart.
+        pixel_size: [B, 2] source pixels per pixel in y and x; None means 1."""
         alpha_map, k_map, _ = self.physics_encoder(thermal_seq, rgb, times=times)
-        pde_loss, pde_dict = self.pde_loss(thermal_seq, alpha_map, k_map, T_amb, times=times)
+        pde_loss, pde_dict = self.pde_loss(thermal_seq, alpha_map, k_map, T_amb, times=times,
+                                           pixel_size=pixel_size)
         return pde_loss, pde_dict
 
     def forward(self, rgb, thermal_seq, label=None, count_gt=None, T_amb=None,
-                thermal_seq2=None, times=None, times2=None, rgb2=None):
+                thermal_seq2=None, times=None, times2=None, rgb2=None, pixel_size=None):
         """Stage 2: full forward with all losses (logits only if label is None).
 
         count_gt: [B] object counts; samples with a negative count (no count
                   available) are left out of both count losses.
         times:    [B, T] frame times in seconds; None means thermal_dt apart.
         times2:   frame times of thermal_seq2; None means the same as times.
-        rgb2:     RGB image aligned with thermal_seq2; None means rgb."""
+        rgb2:     RGB image aligned with thermal_seq2; None means rgb.
+        pixel_size: [B, 2] source pixels per pixel in y and x, for the PDE loss;
+                  None means 1."""
         if times2 is None:
             times2 = times
         if rgb2 is None:
@@ -428,7 +451,8 @@ class SyntheticModel(nn.Module):
             return seg_out
 
         seg_loss    = self.seg_criterion(seg_out, label.long())
-        pde_loss, _ = self.pde_loss(thermal_seq, alpha_map, k_map, T_amb, times=times)
+        pde_loss, _ = self.pde_loss(thermal_seq, alpha_map, k_map, T_amb, times=times,
+                                    pixel_size=pixel_size)
         # A count of -1 means "not annotated": train the count heads on the others.
         has_count = None if count_gt is None else (count_gt.view(-1) >= 0)
         if has_count is not None and bool(has_count.any()):
@@ -873,8 +897,12 @@ def train_stage1(model, loader, optimizer, device, epoch, num_epochs, log):
         T_amb     = T_amb.view(-1, 1, 1, 1)                            # [B,1,1,1]
 
         times     = batch['times'].to(device, non_blocking=True)       # [B,T]
+        pixel_size = batch.get('pixel_size')                           # with --scale-aware-pde
+        if pixel_size is not None:
+            pixel_size = pixel_size.to(device, non_blocking=True)      # [B,2]
 
-        pde_loss, _ = model.forward_physics_pretrain(rgb, therm, T_amb, times=times)
+        pde_loss, _ = model.forward_physics_pretrain(rgb, therm, T_amb, times=times,
+                                                     pixel_size=pixel_size)
 
         optimizer.zero_grad()
         pde_loss.backward()
@@ -913,6 +941,9 @@ def train_stage2(model, loader, optimizer, device, epoch, num_epochs, log, scale
         count_gt = batch.get('count_gt')
         if count_gt is not None:
             count_gt = count_gt.to(device, non_blocking=True)
+        pixel_size = batch.get('pixel_size')                    # with --scale-aware-pde
+        if pixel_size is not None:
+            pixel_size = pixel_size.to(device, non_blocking=True)
 
         # Generate augmented second view (thermal, times, RGB) for contrastive loss
         therm2, times2, rgb2 = (_augment_thermal_view(therm, times, rgb) if use_contrast
@@ -923,7 +954,8 @@ def train_stage2(model, loader, optimizer, device, epoch, num_epochs, log, scale
             with autocast():
                 loss, losses = model(rgb, therm, label=label, count_gt=count_gt,
                                      T_amb=T_amb, thermal_seq2=therm2,
-                                     times=times, times2=times2, rgb2=rgb2)
+                                     times=times, times2=times2, rgb2=rgb2,
+                                     pixel_size=pixel_size)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -932,7 +964,8 @@ def train_stage2(model, loader, optimizer, device, epoch, num_epochs, log, scale
         else:
             loss, losses = model(rgb, therm, label=label, count_gt=count_gt,
                                  T_amb=T_amb, thermal_seq2=therm2,
-                                 times=times, times2=times2, rgb2=rgb2)
+                                 times=times, times2=times2, rgb2=rgb2,
+                                 pixel_size=pixel_size)
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
@@ -1118,7 +1151,18 @@ def main():
     parser.add_argument('--val-file',     default=None,
                         help='Validation split file that selects best.pth (default: '
                              '<data-dir>/val.txt if it exists; otherwise the test split '
-                             'selects the checkpoint and a warning is logged)')
+                             'selects the checkpoint and a warning is logged). It must share '
+                             'no sample with the training or test split. none: do not use '
+                             '<data-dir>/val.txt')
+    parser.add_argument('--count-follows-crop', action='store_true',
+                        help='Multiply the object count of a training sample by the share of the '
+                             'object pixels that its random crop shows; mirrored objects in '
+                             'the filled-up border of an image smaller than the crop count too '
+                             '(default: the count of the whole image is the target)')
+    parser.add_argument('--scale-aware-pde', action='store_true',
+                        help='Give the physics loss the pixel size of the randomly rescaled '
+                             'training image, so that alpha is in pixels^2/s of the stored image '
+                             'at every scale (default: pixel size 1 at every scale)')
     parser.add_argument('--w-pde',        type=float, default=0.1,
                         help='Weight of the PDE residual loss in Stage 2 (default: 0.1)')
     parser.add_argument('--thermal-dt',   type=float, default=0.1,
@@ -1163,13 +1207,23 @@ def main():
         args.train_file = os.path.join(_ROOT, args.train_file)
     if args.test_file and not os.path.isabs(args.test_file):
         args.test_file = os.path.join(_ROOT, args.test_file)
+    no_val_file = args.val_file == 'none'        # do not use <data-dir>/val.txt
+    if no_val_file:
+        args.val_file = None
     if args.val_file and not os.path.isabs(args.val_file):
         args.val_file = os.path.join(_ROOT, args.val_file)
     if args.val_file and not os.path.isfile(args.val_file):
         parser.error(f'--val-file {args.val_file} does not exist')
-    if args.val_file is None:
-        _default_val = os.path.join(args.data_dir, 'val.txt')
-        args.val_file = _default_val if os.path.isfile(_default_val) else None
+    default_val = os.path.join(args.data_dir, 'val.txt')
+    if args.val_file is None and not no_val_file and os.path.isfile(default_val):
+        args.val_file = default_val
+    if args.val_file:                            # before anything is written
+        check_val_list(
+            args.val_file,
+            [args.train_file or os.path.join(args.data_dir, 'train.txt'),
+             args.test_file or os.path.join(args.data_dir, 'test.txt')],
+            'To train without a validation split, pass --val-file none: the test split then '
+            'selects best.pth and its score is biased upwards.')
 
     # ------------------------------------------------------------------
     # Device & reproducibility
@@ -1231,6 +1285,7 @@ def main():
         setting=setting, split_name='train',
         preprocess=train_pre, num_frames=args.num_frames,
         frame_interval=args.thermal_dt, time_mode=args.time_mode,
+        count_follows_crop=args.count_follows_crop, return_pixel_size=args.scale_aware_pde,
     )
 
     def _eval_dataset(source):
@@ -1245,8 +1300,6 @@ def main():
     if args.val_file:
         val_dataset  = _eval_dataset(args.val_file)
         test_dataset = _eval_dataset(setting['eval_source'])
-        if len(val_dataset) == 0:
-            raise ValueError(f'Validation split {args.val_file} is empty')
     else:
         val_dataset  = _eval_dataset(setting['eval_source'])
         test_dataset = None
@@ -1280,15 +1333,22 @@ def main():
     log.info(f'  Train samples:{len(train_dataset)}  Val samples:{len(val_dataset)}'
              + (f'  Test samples:{len(test_dataset)}' if test_dataset is not None else ''))
     if test_dataset is None:
-        log.info(f'  WARNING: no validation split ({os.path.join(args.data_dir, "val.txt")} not '
-                 f'found, --val-file not given): the test split selects best.pth, so its score is '
-                 f'optimistically biased.')
+        reason = ('--val-file none' if no_val_file else
+                  f'{default_val} not found, --val-file not given')
+        log.info(f'  WARNING: no validation split ({reason}): the test split selects best.pth, so '
+                 f'its score is optimistically biased.')
     else:
         log.info(f'  Selection:    best.pth by mIoU on {args.val_file}; test split scored once at the end')
-        for _name, _other in (('train', train_dataset), ('test', test_dataset)):
-            _shared = len(set(val_dataset.file_names) & set(_other.file_names))
-            if _shared:
-                log.info(f'  WARNING: {_shared} validation sample(s) are also in the {_name} split.')
+    if len(train_dataset):
+        with Image.open(os.path.join(setting['rgb_root'],
+                                     train_dataset.file_names[0] + setting['rgb_format'])) as im:
+            im_w, im_h = im.size
+        if (im_h, im_w) != (args.img_h, args.img_w):
+            log.info(f'  NOTE: the first training image is {im_h}x{im_w}, not {args.img_h}x{args.img_w}: '
+                     f'training crops images at their own scale (times 0.75 to 1.25), validation and '
+                     f'test resize the whole image to {args.img_h}x{args.img_w}, which changes the size '
+                     f'of objects by a factor of {args.img_h / im_h:.3g} in height and '
+                     f'{args.img_w / im_w:.3g} in width.')
     log.info(f'  Batch size:   {args.batch_size} (S1) / {s2_bs} (S2)  '
              f'Iters/epoch: {len(train_loader)}')
     log.info(f'  Stage 1:      {args.stage1_epochs} epochs  (PDE pretraining)')
@@ -1302,6 +1362,10 @@ def main():
                  f'(low-contrast scenes and FLIR sequences: about 0.5 s).')
     if args.time_mode != 'none':
         log.info(f'  [CONTROL]     time_mode={args.time_mode} on all splits')
+    if args.count_follows_crop:
+        log.info('  Count target: scaled by the share of the object pixels in the training crop')
+    if args.scale_aware_pde:
+        log.info('  Physics loss: pixel size follows the training scale (alpha in source pixels^2/s)')
     if args.fix_gamma0:
         log.info('  [CONTROL]     gate scalar gamma fixed at 0')
     if args.w_contrast > 0:
@@ -1356,6 +1420,8 @@ def main():
         'model_config': {**model.model_config, 'data': data_dir_arg, 'num_frames': args.num_frames},
         'time_mode':    args.time_mode,
         'moco_legacy_init': args.moco_legacy_init,
+        'count_follows_crop': args.count_follows_crop,
+        'scale_aware_pde':  args.scale_aware_pde,
     }
     log.info(f'  Model built in {time.time()-_t0:.1f}s')
 
@@ -1372,6 +1438,12 @@ def main():
         # A pretraining checkpoint holds only physics_encoder.* tensors; the other
         # modules keep their initialisation.
         _load_pretrained(model, ckpt, log, args.allow_partial_pretrain)
+        if bool(ckpt.get('scale_aware_pde', False)) != args.scale_aware_pde:
+            with_, without = (('this run', 'the checkpoint') if args.scale_aware_pde else
+                              ('the checkpoint', 'this run'))
+            log.info(f'    WARNING: {with_} uses --scale-aware-pde and {without} does not: alpha is '
+                     f'in source pixels^2/s in the one, in pixels^2/s of the rescaled image in the '
+                     f'other.')
         log.info('    Weights loaded.\n')
     elif skip_stage1:
         log.info('--- Skipping Stage 1: --ablate-alpha and --ablate-k hold both maps constant, '

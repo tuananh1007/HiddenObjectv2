@@ -250,3 +250,30 @@ def test_evaluation_tools_agree_on_a_dataset_with_255(tmp_path, heat_pulse_dir, 
     assert scores['mIoU'] == pytest.approx((scores['background'] + scores['fruit']) / 2, abs=1e-4)
     out = run_tool('tools/eval_cross_material.py', *args)
     assert f'{100 * scores["mIoU"]:.1f}' in out
+
+
+@pytest.mark.parametrize('tool, key', [('eval_cross_material', 'mean_obj_IoU'),
+                                       ('eval_cross_species', 'mean_fruit_IoU')])
+def test_mean_object_iou_per_image_ignores_255(tool, key, scene):
+    label, ignored, pred = scene
+    module = importlib.import_module(f'tools.{tool}')
+    for y in (label, ignored):
+        result = module.evaluate(SceneModel([pred]), make_scenes(y), 'cpu')
+        assert result[key] == pytest.approx(expected_iou(pred, y, 1))
+    # The prediction on the ignored pixels changes nothing
+    other = np.where(ignored == 255, 1 - pred, pred)
+    assert (module.evaluate(SceneModel([other]), make_scenes(ignored), 'cpu')
+            == module.evaluate(SceneModel([pred]), make_scenes(ignored), 'cpu'))
+
+
+@pytest.mark.parametrize('tool, key', [('eval_cross_material', 'mean_obj_IoU'),
+                                       ('eval_cross_species', 'mean_fruit_IoU')])
+def test_cross_tools_leave_out_an_image_without_labelled_pixel(tool, key, scene, capsys):
+    label, _, pred = scene
+    module = importlib.import_module(f'tools.{tool}')
+    alone = module.evaluate(SceneModel([pred]), make_scenes(label), 'cpu')
+    both = module.evaluate(SceneModel([pred]), make_scenes(np.full((H, W), 255), label), 'cpu')
+    assert 's0: no labelled pixel, left out' in capsys.readouterr().out
+    assert both == alone and both['detection_rate'] == 1.0
+    with pytest.raises(ValueError, match='labelled pixel'):
+        module.evaluate(SceneModel([]), make_scenes(np.full((H, W), 255)), 'cpu')

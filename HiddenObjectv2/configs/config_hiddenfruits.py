@@ -65,6 +65,13 @@ C.count_root_folder = osp.join(C.dataset_path, 'Counts')
 C.train_source = osp.join(C.dataset_path, 'train.txt')
 C.eval_source  = osp.join(C.dataset_path, 'test.txt')
 
+# Validation list: train.py selects its best epoch on it and scores eval_source once at the
+# end. It must share no sample with train_source or eval_source. None: eval_source selects
+# the epoch, and its score is then biased upwards. eval.py does not read this entry.
+C.val_source = osp.join(C.dataset_path, 'val.txt')
+if not osp.isfile(C.val_source):
+    C.val_source = None
+
 # Class definitions (adapt to your fruit + background labels)
 C.num_classes = 2                    # background (0) + fruit (1)
 C.class_names = ['background', 'fruit']
@@ -169,6 +176,10 @@ C.train_scale_array = [0.75, 1.0, 1.25]
 C.fix_bias   = True
 C.bn_eps     = 1e-3
 C.bn_momentum = 0.1
+# With several processes: False computes BatchNorm statistics in each process on its own;
+# True computes them over all processes with SyncBatchNorm, which needs CUDA. No effect
+# with one process. The weights in a checkpoint have the same names and shapes either way.
+C.sync_bn     = False
 
 # ===========================================================================
 # Evaluation

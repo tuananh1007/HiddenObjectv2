@@ -129,8 +129,9 @@ class UnlabeledThermalDataset(Dataset):
           Times/      <name>.npy  float32 [T], optional: seconds from the first frame
 
     If a split_file is provided (plain-text, one stem per line) only those
-    samples are loaded, and the file must exist.  Otherwise all .npy files in
-    Thermal/ are used.
+    samples are loaded, and the file must exist.  Its names without a file in
+    Thermal/ are left out and listed in the attribute `missing`.  Otherwise all
+    .npy files in Thermal/ are used.
 
     Each sample carries the times of its frames: from Times/ if present, otherwise
     thermal_dt seconds apart.  The frames that are selected from a longer sequence
@@ -180,10 +181,10 @@ class UnlabeledThermalDataset(Dataset):
             names.sort()
 
         # Keep only names that have a thermal file
-        self.names = [
-            n for n in names
-            if os.path.exists(os.path.join(self.thermal_dir, n + '.npy'))
-        ]
+        self.names, self.missing = [], []
+        for n in names:
+            found = os.path.exists(os.path.join(self.thermal_dir, n + '.npy'))
+            (self.names if found else self.missing).append(n)
 
     def __len__(self):
         return len(self.names)
@@ -449,12 +450,12 @@ def build_flir_dataset(data_dir, split, num_frames, crop_h, crop_w, thermal_dt=0
         <data-dir>/rgb/*.jpg             (optional paired visible)
 
     The `split` parameter selects the v2 folders: 'train', 'test' (the val folder) or
-    'all' (both).
+    'all' (those that exist). FileNotFoundError if the folder of 'train' or 'test' is missing
+    while the other one is there.
     For v1 / flat layouts the split is ignored (all images are used).
     """
     if split == 'all':
-        # Asked for as 'train' and 'test', and only where the folder exists: 'test' without a
-        # val folder means the train folder, which would then be used twice.
+        # Only the folders that exist: asking for a missing one is an error
         parts = [s for s, key in (('train', 'train'), ('test', 'val'))
                  if os.path.isdir(os.path.join(data_dir, f'images_thermal_{key}', 'data'))]
         if parts:
@@ -472,15 +473,12 @@ def build_flir_dataset(data_dir, split, num_frames, crop_h, crop_w, thermal_dt=0
                                     num_frames=num_frames, crop_h=crop_h, crop_w=crop_w,
                                     thermal_dt=thermal_dt)
 
-    # If split_key was val but only train exists (user ran --split train on v2)
-    # treat entire train dir as the corpus regardless of split flag
-    v2_ir_train = os.path.join(data_dir, 'images_thermal_train', 'data')
-    if os.path.isdir(v2_ir_train):
-        v2_rgb_train = os.path.join(data_dir, 'images_rgb_train', 'data')
-        rgb_dir = v2_rgb_train if os.path.isdir(v2_rgb_train) else None
-        return SingleFrameIRDataset(v2_ir_train, rgb_dir=rgb_dir,
-                                    num_frames=num_frames, crop_h=crop_h, crop_w=crop_w,
-                                    thermal_dt=thermal_dt)
+    v2_other = os.path.join(
+        data_dir, f'images_thermal_{"train" if split_key == "val" else "val"}', 'data')
+    if os.path.isdir(v2_other):
+        raise FileNotFoundError(
+            f'--split {split} needs the folder {v2_ir}, which does not exist. The other images '
+            f'of this FLIR ADAS v2 folder, in {v2_other}, are not used in its place.')
 
     # --- FLIR ADAS v1 / legacy flat layout --------------------------------
     for subdir in ('thermal_8_bit', os.path.join('images', 'thermal'), 'thermal'):
@@ -700,6 +698,14 @@ def main():
             num_frames=args.num_frames, crop_h=args.crop_h, crop_w=args.crop_w,
             thermal_dt=args.thermal_dt,
         )
+        if ds.missing:
+            log.info(f'  WARNING: {len(ds.missing)} of {len(ds.missing) + len(ds)} names in '
+                     f'{split_file} have no file in {ds.thermal_dir} and are left out: '
+                     + ', '.join(ds.missing[:5]) + (', ...' if len(ds.missing) > 5 else ''))
+        if len(ds) == 0:
+            raise ValueError(f'no sample left in {data_dir}: ' + (
+                f'no name in {split_file} has a .npy file in {ds.thermal_dir}' if split_file
+                else f'there is no .npy file in {ds.thermal_dir}'))
         for name in ds.names:
             # Some prepared folders (CART_HR) store one image repeated as a sequence.
             try:
@@ -747,6 +753,9 @@ def main():
                 extra, num_frames=args.num_frames,
                 crop_h=args.crop_h, crop_w=args.crop_w, thermal_dt=args.thermal_dt,
             )
+            if len(extra_ds) == 0:
+                raise ValueError(f'--extra-dirs: no image in {extra}. Only files directly in the '
+                                 f'folder count ({", ".join(SingleFrameIRDataset.IMG_EXTS)})')
         datasets.append(extra_ds)
         log.info(f'  Extra dir:  {extra}  ({len(extra_ds)} samples)')
 

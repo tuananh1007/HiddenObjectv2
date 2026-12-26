@@ -205,7 +205,7 @@ def _percentile(x: torch.Tensor, q: float) -> torch.Tensor:
 
     kthvalue is used because torch.quantile limits the size of its input.
     """
-    n = x.shape[1]
+    n = int(x.shape[1])                 # a tensor while the model is traced
     return x.kthvalue(1 + int(round(q * (n - 1))), dim=1).values
 
 
@@ -596,7 +596,11 @@ class PhysicsEncoder(nn.Module):
             if times is None:
                 times = torch.arange(T, device=thermal_seq.device,
                                      dtype=torch.float32) * self.thermal_dt
-            times = prepare_times(times, B, T, thermal_seq.float())
+            checked = prepare_times(times, B, T, thermal_seq.float())
+            # While the model is traced for an export, prepare_times checks the example but
+            # returns it as a constant of the graph. Times that are an input stay [B, T] as given.
+            if not (torch.jit.is_tracing() and times.dim() == 2):
+                times = checked
             thermal_5d = self.thermal_features(thermal_seq, times).unsqueeze(2)  # [B, 5, 1, H, W]
         else:
             thermal_5d = thermal_seq.unsqueeze(1)                   # [B, 1, T, H, W]

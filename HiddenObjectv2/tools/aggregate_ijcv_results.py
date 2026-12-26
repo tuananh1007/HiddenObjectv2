@@ -10,11 +10,12 @@ Which score is read from a train.log:
   val   the last "Best mIoU" line of a run with a validation split but no "Test mIoU:"
         line, for example one that stopped early. It is a validation score. Such a run is
         recognised by its "Selection:" line, or by "validation split)" on the final
-        "Best mIoU:" line.
+        "Best mIoU:" line. A warning counts such runs. They are left out of the mean, the
+        deviation and n of a group that has other runs.
   best  the last "Best mIoU" line of any other log. The test split selected the
         checkpoint, so this is the highest test score of the run and biased upwards.
-The output marks every run with one of the three. A group that mixes them is still
-averaged, with a warning, because its mean compares unlike numbers.
+The output marks every run with one of the three. A group that mixes test and best is
+still averaged, with a warning, because its mean compares unlike numbers.
 
 Usage:
     python tools/aggregate_ijcv_results.py
@@ -101,8 +102,31 @@ def warn_if_mixed(label, sources):
         print(f'  WARNING: {label} mixes {" with ".join(kinds)}. They are not comparable.')
 
 
+def warn_if_unfinished(label, sources, averaged=True):
+    """Warn when runs with a validation split have no final test score. averaged: whether
+    the group is reported as a mean."""
+    n = sources.count('val')
+    if n:
+        rest = ('' if n == len(sources) else
+                ' They are left out of the mean.' if averaged else '')
+        print(f'  WARNING: {label}: {n} of {len(sources)} runs did not finish: they have a '
+              f'validation split but no final test score. Their scores, marked val, are '
+              f'validation scores, not test scores.{rest}')
+
+
+def counted_sources(sources):
+    """The sources of the runs that enter the mean of a group: all but the validation
+    scores, unless there is nothing else."""
+    return [s for s in sources if s != 'val'] or sources
+
+
 def collect_multiseed(pattern, label):
-    """Collect results from multi-seed experiment directories."""
+    """
+    Collect results from multi-seed experiment directories.
+
+    'values' and 'sources' hold every run with a score. 'n_seeds' and the statistics leave
+    out validation scores if the group has other runs (see counted_sources).
+    """
     dirs = sorted(glob.glob(os.path.join(_ROOT, 'logs', pattern)))
     if not dirs:
         return None
@@ -117,15 +141,17 @@ def collect_multiseed(pattern, label):
     if not mious:
         return None
 
+    kinds = counted_sources(sources)
+    counted = [v for v, s in zip(mious, sources) if s in kinds]
     return {
         'label': label,
-        'n_seeds': len(mious),
+        'n_seeds': len(counted),
         'values': mious,
         'sources': sources,
-        'mean': float(np.mean(mious)),
-        'std': float(np.std(mious)),
-        'min': float(np.min(mious)),
-        'max': float(np.max(mious)),
+        'mean': float(np.mean(counted)),
+        'std': float(np.std(counted)),
+        'min': float(np.min(counted)),
+        'max': float(np.max(counted)),
     }
 
 
@@ -194,7 +220,8 @@ def main():
             print(f'  {name}: {data["mean"]:.2f} ± {data["std"]:.2f}% '
                   f'(seeds: {data["values"]}, n={data["n_seeds"]}, '
                   f'score: {", ".join(data["sources"])})')
-            warn_if_mixed(name, data['sources'])
+            warn_if_unfinished(name, data['sources'])
+            warn_if_mixed(name, counted_sources(data['sources']))
         else:
             print(f'  {name}: NOT FOUND')
 
@@ -211,7 +238,8 @@ def main():
             print(f'  {name}: {data["mean"]:.2f} ± {data["std"]:.2f}% '
                   f'(seeds: {data["values"]}, n={data["n_seeds"]}, '
                   f'score: {", ".join(data["sources"])})')
-            warn_if_mixed(name, data['sources'])
+            warn_if_unfinished(name, data['sources'])
+            warn_if_mixed(name, counted_sources(data['sources']))
         else:
             print(f'  {name}: NOT FOUND')
 
@@ -229,7 +257,9 @@ def main():
                 g = f'{r["gamma"]:.4f}' if r['gamma'] is not None else 'N/A'
                 p = f'{r["pde_loss"]:.1f}' if r['pde_loss'] is not None else 'N/A'
                 print(f'  {r["T"]:>4} {r["miou"]:>9.2f}% {g:>10} {p:>10} {r["source"]:>6}')
-            warn_if_mixed(label, [r['source'] for r in data['results']])
+            sources = [r['source'] for r in data['results']]
+            warn_if_unfinished(label, sources, averaged=False)
+            warn_if_mixed(label, counted_sources(sources))
         else:
             print(f'\n  {label}: NOT FOUND')
 

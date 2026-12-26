@@ -76,6 +76,10 @@ class PDEResidualLoss(nn.Module):
                  intervals this is (T[t+1] − T[t-1]) / (2·dt)
         ∇²T    ≈ (Σ_neighbor(T) − 4·T) / dx²           5-point Laplacian
 
+    For an image that was resized, forward() takes the size of its pixels: the second
+    differences in y and x are then divided by the squares of dx * pixel_size, and alpha
+    refers to the pixels of the image before resizing, whatever the scale.
+
     Image borders are treated as zero-flux: edge pixels are replicated. (Padding
     with zeros would put a 0-degree neighbour next to every edge pixel.)
 
@@ -136,18 +140,25 @@ class PDEResidualLoss(nn.Module):
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _laplacian(self, T_frame: torch.Tensor) -> torch.Tensor:
+    def _laplacian(self, T_frame: torch.Tensor, pixel_size: torch.Tensor = None) -> torch.Tensor:
         """
         Compute discrete Laplacian ∇²T for a batch of single-channel frames,
         with replicated edge pixels (zero-flux borders).
 
         Args:
-            T_frame: [B, 1, H, W]
+            T_frame:    [B, 1, H, W]
+            pixel_size: [B, 2] pixel spacing in y and x in units of dx, or None for 1.
         Returns:
             lap:     [B, 1, H, W]
         """
         T_frame = F.pad(T_frame, (1, 1, 1, 1), mode='replicate')
-        return F.conv2d(T_frame, self.laplacian_kernel.to(T_frame.dtype))
+        if pixel_size is None:
+            return F.conv2d(T_frame, self.laplacian_kernel.to(T_frame.dtype))
+        centre = 2.0 * T_frame[..., 1:-1, 1:-1]
+        d2y = T_frame[..., 2:, 1:-1] + T_frame[..., :-2, 1:-1] - centre
+        d2x = T_frame[..., 1:-1, 2:] + T_frame[..., 1:-1, :-2] - centre
+        spacing2 = (pixel_size * self.dx) ** 2                     # [B, 2]
+        return d2y / spacing2[:, 0, None, None, None] + d2x / spacing2[:, 1, None, None, None]
 
     def _temporal_deriv(self, T_seq: torch.Tensor, times: torch.Tensor = None) -> torch.Tensor:
         """
@@ -210,6 +221,7 @@ class PDEResidualLoss(nn.Module):
         k: torch.Tensor,
         T_amb: torch.Tensor = None,
         times: torch.Tensor = None,
+        pixel_size: torch.Tensor = None,
     ):
         """
         Compute total physics loss.
@@ -225,6 +237,8 @@ class PDEResidualLoss(nn.Module):
                     temperature of the last frame (coolest → closest to ambient).
             times:  [B, T] or [T] frame times in seconds, strictly increasing
                     (ValueError otherwise). If None, frames are self.dt apart.
+            pixel_size: [B, 2] size of a pixel in y and x, in source pixels, for images that
+                    were resized (ValueError unless finite and positive). If None, 1.
 
         Returns:
             total_loss:  Scalar tensor for backpropagation.
@@ -237,13 +251,19 @@ class PDEResidualLoss(nn.Module):
         with torch.autocast(device_type=T_seq.device.type, enabled=False):
             return self._loss(
                 T_seq.to(dtype), alpha.to(dtype), k.to(dtype),
-                None if T_amb is None else T_amb.to(dtype), times)
+                None if T_amb is None else T_amb.to(dtype), times, pixel_size)
 
-    def _loss(self, T_seq, alpha, k, T_amb, times):
+    def _loss(self, T_seq, alpha, k, T_amb, times, pixel_size=None):
         """Body of forward(), with every input in one floating type and autocast off."""
         B, T, H, W = T_seq.shape
         if times is not None:
             times = prepare_times(times, B, T, T_seq)
+        if pixel_size is not None:
+            pixel_size = torch.as_tensor(pixel_size).to(T_seq)
+            if pixel_size.shape != (B, 2):
+                raise ValueError(f'pixel_size must have shape [{B}, 2], got {tuple(pixel_size.shape)}')
+            if not bool((torch.isfinite(pixel_size) & (pixel_size > 0)).all()):
+                raise ValueError(f'pixel_size must be finite and positive, got {pixel_size.tolist()}')
 
         if T < 3:
             # Need at least 3 frames for the three-point time derivative
@@ -263,7 +283,8 @@ class PDEResidualLoss(nn.Module):
 
         # Laplacian for each interior frame: reshape for batch conv
         T_flat    = T_intr.reshape(B * (T - 2), 1, H, W)
-        lap_flat  = self._laplacian(T_flat)        # [B*(T-2), 1, H, W]
+        lap_flat  = self._laplacian(               # [B*(T-2), 1, H, W]
+            T_flat, None if pixel_size is None else pixel_size.repeat_interleave(T - 2, dim=0))
         lap       = lap_flat.reshape(B, T - 2, H, W)
 
         # Broadcast alpha and k across interior frames

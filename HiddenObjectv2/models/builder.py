@@ -84,6 +84,22 @@ def _build_v1_backbone(backbone_name: str, pretrained=None):
 
 
 # ---------------------------------------------------------------------------
+# Helper: BatchNorm over several processes
+# ---------------------------------------------------------------------------
+
+def sync_batchnorm(model):
+    """
+    Return the model with every BatchNorm layer replaced by SyncBatchNorm, which computes its
+    statistics over all processes. Parameters, buffers and their names stay as they are, so
+    checkpoints fit both forms. RuntimeError without CUDA, which SyncBatchNorm needs.
+    """
+    if not torch.cuda.is_available():
+        raise RuntimeError('SyncBatchNorm needs CUDA, which is not available here. Set '
+                           'sync_bn = False in the config.')
+    return nn.SyncBatchNorm.convert_sync_batchnorm(model)
+
+
+# ---------------------------------------------------------------------------
 # Full HiddenObjects Task 2 Model
 # ---------------------------------------------------------------------------
 
@@ -94,7 +110,8 @@ class HiddenObjectsTask2(nn.Module):
     Args:
         cfg: EasyDict configuration (see configs/config_hiddenfruits.py).
         criterion: Segmentation loss function.
-        norm_layer: Normalization layer class.
+        norm_layer: Not used: the layers are BatchNorm. sync_batchnorm() converts them for a
+                    run with several processes.
         load_backbone_weights: Load pretrained weights into the backbone: the file
                     cfg.pretrained_model if set, else the ImageNet weights of the variant;
                     RuntimeError if they cannot be loaded. train.py sets it for a new run.

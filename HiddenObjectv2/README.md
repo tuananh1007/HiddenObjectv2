@@ -67,7 +67,7 @@ HiddenObjectv2/
 | `tools/train_synthetic.py` | Trainer used by the experiment scripts (stub or VMamba backbone) | `--backbone`, `--data-dir`, `--stage1-epochs`, `--stage2-epochs`, `--stage2-only CKPT`, `--num-frames`, `--img-h`, `--img-w`; more below |
 | `tools/pretrain_physics_unlabeled.py` | Self-supervised physics pre-training only | `--data-dir`, `--dataset-format`, `--extra-dirs`, `--epochs`, `--out-ckpt`, `--thermal-encoder`, `--thermal-dt`, `--split {train,test,all}`, `--allow-static-images`, `--skip-unreadable` |
 | `tools/pretrain_physics_flir_combined.sh` | Physics pre-training on FLIR ADAS v2 + LLVIP + KFuji | `--epochs`, `--batch-size`, `--lr`, `--stage2` |
-| `tools/train_rgb_baseline.py` | RGB-only baseline (DeepLabV3+ / U-Net) | `--arch {unet,deeplabv3p}`, `--data-dir`, `--val-file` |
+| `tools/train_rgb_baseline.py` | RGB-only baseline (DeepLabV3+ / U-Net) | `--arch {unet,deeplabv3p}`, `--data-dir`, `--val-file`, `--img-h` and `--img-w` (size of the training crops; validation and test use whole images at their own size) |
 
 `tools/train_synthetic.py` does not read a config file; every setting is a command-line flag.
 `--stage2-only CKPT` skips Stage 1 and loads every weight in `CKPT` whose name and shape match, so it
@@ -85,7 +85,9 @@ Settings for time, controls and model selection (the defaults keep the released 
 | `--w-pde W` | 0.1 | Weight of the physics loss in Stage 2 |
 | `--time-mode {none,shuffle,reverse,repeat_first,repeat_mean}` | `none` | Control: change the frames of every split after loading, leaving their times as they are |
 | `--fix-gamma0` | off | Keep the count-guided gate scalar at zero (the gate is then an identity) |
-| `--val-file FILE` | `<data-dir>/val.txt` if it exists | Split that selects `best.pth`; the test split is then scored once, after training |
+| `--val-file FILE` | `<data-dir>/val.txt` if it exists | Split that selects `best.pth`; the test split is then scored once, after training. The run stops if the list is empty or shares samples with the training or test split. `none`: do not use `<data-dir>/val.txt`; the test split then selects |
+| `--count-follows-crop` | off | Multiply the object count of a training sample by the share of the object pixels (labels other than 0 and 255) that its random crop shows. Mirrored objects in the border of an image that is smaller than the crop count too, so the target can exceed the stored count. Without it, the target is the count of the whole image |
+| `--scale-aware-pde` | off | Give the physics loss the pixel size of the randomly rescaled training image, so that α is in pixels² per second of the stored image at every scale. Without it, the pixel size is 1. `--stage2-only` warns if the checkpoint and the run differ in this |
 | `--moco-legacy-init` | off | With `--use-moco`: leave the momentum encoder at its random initialisation when Stage 2 starts. By default it is copied from the physics encoder there, after Stage 1 or `--stage2-only`. Earlier versions did not do that; this flag reproduces their behaviour |
 | `--random-backbone` | off | Start a VMamba backbone from random weights. Without it, ImageNet weights that are missing or do not fit are an error, also with `--stage2-only`, which loads no backbone weights from a physics checkpoint |
 | `--ablate-alpha`, `--ablate-k` | off | Hold the α or the k map constant. With both, Stage 1 has nothing to train and is skipped; adding `--stage1-only` is then an error |
@@ -94,9 +96,10 @@ Without a validation file the test split selects `best.pth`, so the reported sco
 log warns about it. With one, `Best mIoU` in the log is the validation score and the log ends with a
 `Test mIoU:` line. `tools/aggregate_ijcv_results.py` reads the `Test mIoU:` line if there is one and
 `Best mIoU` otherwise. It marks each run with `test`, with `val` (a run with a validation split that has no
-test score, for example one that stopped early) or with `best` (selected on the test split), and warns when
-a group mixes them. `tools/train_rgb_baseline.py` selects, warns and logs in the same way, so its logs are read
-alike.
+test score, for example one that stopped early) or with `best` (selected on the test split). It warns about
+`val` runs and leaves them out of the mean, the deviation and n if the group has other runs. A group that
+mixes `test` and `best` is averaged, with a warning. `tools/train_rgb_baseline.py` selects, warns and logs in
+the same way, accepts `--val-file none` too, and its logs are read alike.
 
 **Data without `Times/`** (downloaded copies, and everything prepared before the tools wrote times):
 low-contrast scenes and FLIR frames are about 0.5 s apart and need `--thermal-dt 0.5`.
@@ -134,8 +137,15 @@ A new run loads ImageNet weights into the backbone, from the file `pretrained_mo
 is `None`, from the standard file of the variant (see [Environment Details](#environment-details)). It stops if
 they cannot be loaded; `--random_backbone` starts from random weights. `--continue` does not need the file.
 With several processes, `batch_size` is the batch size of each process and BatchNorm statistics are computed
-per process, as the log says at the start; the logged loss values are averages over the processes. The best
-epoch is selected on `eval_source` in the config, which is `test.txt` by default.
+per process, as the log says at the start; the logged loss values are averages over the processes.
+`sync_bn = True` in the config computes the statistics over all processes with SyncBatchNorm. It needs CUDA
+and has no effect with one process. Checkpoints fit both settings. Training with it has not been tested.
+
+The best epoch is selected on `val_source` in the config, by default the dataset's `val.txt` if it exists. Its
+checkpoint is then scored once on `eval_source` (`test.txt`), logged as `Test mIoU:`. Without a validation list
+`eval_source` selects the epoch, its score is biased upwards, and the log warns about it. A validation list that
+is empty or shares samples with `train_source` or `eval_source` stops the run. `eval.py` reads `eval_source`
+only. `seed` in the config also seeds NumPy and Python's `random`; each process adds its local rank.
 
 ### Dataset Preparation
 
@@ -144,11 +154,11 @@ epoch is selected on `eval_source` in the config, which is `test.txt` by default
 | `tools/prepare_kfuji.py` | KFuji RGB-DS → HiddenFruits format, box or ellipse masks (`--mask-type`). The thermal frames are simulated from the label mask. `--val-split` writes `val.txt`; `--strict-ir` stops if a sample has no infrared channel | `--out-dir` |
 | `tools/prepare_flir_adas_thermal.py` | Extracted FLIR ADAS v2 → person/vehicle splits. By default train and test share videos and frames, and both subsets label every object; `--split-by-video` and `--class-specific-labels` change that. With `--split-by-video`, `--val-fraction F` moves that fraction of the videos from train to `val.txt`. Writes `Times/`: `--frame-interval` is the time between annotated frames (default 0.5 s, nominal), `--no-times` leaves the folder out. Stops if the output folder holds a `Times/` or `val.txt` of an earlier run that the new options would not write | `<out-root>/FLIR_ADAS_{Person,Vehicle}/` |
 | `tools/prepare_cart.py` | CART raw → standard format | `datasets/CART/` |
-| `tools/prepare_new_datasets.py` | IRTPVC, CART and CitrusFarm → 373×548 (`--dataset`). IRTPVC keeps 8 log-spaced frames from first to last and writes their times; set `--irtpvc-frame-interval` to the real interval in seconds (the default 1.0 is a placeholder). CART uses the split lists in `datasets/CART`, so run `tools/prepare_cart.py` first; samples in neither list are split by file name, with a warning | `datasets/{IRTPVC,CART,CitrusFarm}_HR/` |
+| `tools/prepare_new_datasets.py` | IRTPVC, CART and CitrusFarm → 373×548 (`--dataset`). IRTPVC keeps 8 log-spaced frames from first to last and writes their times; set `--irtpvc-frame-interval` to the real interval in seconds (the default 1.0 is a placeholder). CART uses the split lists in `datasets/CART`, so run `tools/prepare_cart.py` first; samples in neither list are split by file name, with a warning. The CART labels are land-cover classes, so no `Counts/` is written (`--legacy-counts` writes the number of classes in each image, as earlier versions did); its frames are copies of one image, so there is no `Times/`. CitrusFarm gets `Times/` from the frame numbers in the file names: `--citrusfarm-frame-interval` is the time between consecutive numbers (default 0.1 s), `--citrusfarm-no-times` leaves the folder out | `datasets/{IRTPVC,CART,CitrusFarm}_HR/` |
 | `tools/prepare_v1_data.py` | Convert to v1 baseline format | `datasets_v1/` |
 | `tools/rescale_thermal_contrast.py` | Rescale thermal contrast for low-contrast variant. Links the other folders, `Times/` and the split files as far as the source has them, but not `Truth/` | `--dst` (`--src` is not changed) |
 | `tools/generate_synthetic_data.py` | Synthesize thermal sequences from PDE, with frame times (`Times/`) and the true α, k and ambient temperature (`Truth/`). `--n-val N` adds a validation split and leaves the train and test samples unchanged. Borders are zero-flux, as in the physics loss; `--legacy-border` reproduces the samples of earlier versions | `--out-dir` (default `datasets/HiddenFruits/`) |
-| `tools/make_loto_splits.py` | Leave-One-Tree-Out train/test splits. `--n-val-trees N` moves N training trees of each fold to `val.txt` (KFuji has three trees, so N can only be 1). Pass that file to the trainer with `--val-file`; a later run without the option removes it | `<data-dir>/splits_loto/fold_<tree>/{train,test}.txt`, and `val.txt` with `--n-val-trees` |
+| `tools/make_loto_splits.py` | Leave-One-Tree-Out train/test splits. The samples of `train.txt`, `test.txt` and, if present, `val.txt` are pooled first; with a `val.txt` and no validation trees, pass `--val-file none` to the trainer. `--n-val-trees N` moves N training trees of each fold to `val.txt` (KFuji has three trees, so N can only be 1). Pass that file to the trainer with `--val-file`; a later run without the option removes it | `<data-dir>/splits_loto/fold_<tree>/{train,test}.txt`, and `val.txt` with `--n-val-trees` |
 | `tools/download_datasets.sh` | Download LLVIP (`--llvip`); print the manual FLIR ADAS v2 steps (`--flir`) | `<out-dir>/LLVIP/` |
 
 The folder format, including `Times/`, `Truth/` and `val.txt`, is described under "Dataset Format" in the
@@ -171,14 +181,17 @@ python tools/inspect_checkpoint.py logs/compare_heat_pulse_full/ckpt/best.pth
 
 `tools/metrics.py` holds the metrics the new tools share: object IoU, mIoU, IoU per class and pixel
 accuracy, pooled over pixels. Label 255 means "not labelled" and is ignored there, in the trainers, in
-`eval.py` and in all `tools/eval_*.py` scripts. An image without any labelled pixel is left out where scores are
-computed per image, and the tool names it. No preparation tool writes 255.
+`eval.py` and in the `tools/eval_*.py` scripts. An image without any labelled pixel is left out where
+scores are computed per image, and the tool names it. No preparation tool writes 255.
 
-Faults that are known and not fixed are listed under "Known Faults" in the
-[top-level README](../README.md#known-faults-documented-but-not-fixed), and results that changed with a fix
+Behaviour that is kept by default, with the option that corrects it, and faults that are still open are listed
+under "Known Faults" in the [top-level README](../README.md#known-faults-documented-but-not-fixed), and results that changed with a fix
 under [Numbers That Differ from Earlier Versions](../README.md#numbers-that-differ-from-earlier-versions).
 
 ### Evaluation
+
+The tools do not all average in the same way, and they count detections differently: see
+[What Each Score Means](../README.md#what-each-score-means).
 
 | Script | Measures | Key Args |
 |--------|---------|----------|
@@ -188,11 +201,11 @@ under [Numbers That Differ from Earlier Versions](../README.md#numbers-that-diff
 | `tools/eval_cross_mode.py` | Active (heat-pulse) ↔ passive (diurnal) transfer | `--ckpt`, `--data-dir`; or `--compare` with `--ckpt-hp`, `--ckpt-pa`, `--data-hp`, `--data-pa` |
 | `tools/eval_cross_species.py` | Zero-shot transfer to another fruit species | `--ckpt`, `--data-dir`, `--name` |
 | `tools/eval_occlusion_analysis.py` | Occlusion robustness, stratified by difficulty of the trivial baseline | `--ckpt`, `--data-dir`, `--out-json` |
-| `tools/eval_difficulty_split.py` | Metrics on easy and hard subsets of the test set, ranked by the trivial baseline. VMamba-Tiny with 4 frames only | `--checkpoint`, `--data-dir`, `--test-file`, `--gpu` |
-| `tools/eval_tta.py` | Test-time augmentation (flip/scale) | `--checkpoint`, `--tta`, `--tta-scales a,b,c`, `--sweep` |
+| `tools/eval_difficulty_split.py` | Metrics on easy and hard subsets of the test set, ranked by the trivial baseline. Backbone, image size and number of frames come from the checkpoint; one without stored settings is taken as 373×548 with 4 frames | `--checkpoint`, `--data-dir`, `--test-file`, `--gpu`, `--backbone`, `--num-frames` |
+| `tools/eval_tta.py` | Test-time augmentation (flip/scale). `--sweep` compares settings on `<data-dir>/val.txt` or `--val-file`, then scores the best one once on the test split. Without a validation list, or with `--val-file none`, it compares them on the test split, with a warning | `--checkpoint`, `--tta`, `--tta-scales a,b,c`, `--sweep`, `--val-file` |
 | `tools/eval_trivial_baseline.py` | Trivial baselines (all background, single-frame threshold, cooling-rate threshold); more signals with `--extended` | `--data-dir`, `--split`, `--test-file`, `--extended` |
 | `tools/eval_flir_detailed.py` | Detailed FLIR ADAS per-class metrics | `--ckpt`, `--data-dir`, `--name`, `--out-json` |
-| `tools/aggregate_ijcv_results.py` | Consolidate results under `logs/` (training logs and JSON reports) → tables. Marks each score as `test` (final test score), `val` (validation score of a run without a test score) or `best` (best test score during training) | `--out-dir` |
+| `tools/aggregate_ijcv_results.py` | Consolidate results under `logs/` (training logs and JSON reports) → tables. Marks each score as `test` (final test score), `val` (validation score of a run without a test score, left out of the mean of a group with other runs) or `best` (best test score during training) | `--out-dir` |
 | `tools/smoke_test.py` | End-to-end sanity check (no real data needed) | `--device`, `--data-dir` |
 
 Pass `--backbone` (`stub`, `vmamba_tiny` or `vmamba_small`), `--img-h`, `--img-w` and `--num-frames` to match
@@ -200,11 +213,11 @@ the checkpoint. The ImageNet weights are not needed: every weight comes from the
 weight or stop, so a wrong `--backbone` ends with an error; another image size or number of frames is used
 as given, with a warning. Temporal PCAF and the thermal encoder are read from the checkpoint. The tools
 pass the frame times of the dataset to the model; samples without `Times/` get the `--thermal-dt` the
-checkpoint was trained with. The files written by `tools/export_edge.py` have no input for the times, so a
-`features` model is exported for that one spacing, with a warning. The defaults differ:
+checkpoint was trained with. The files that `tools/export_edge.py` writes for a `features` model have a
+third input for the times. The defaults differ:
 `eval_cross_material.py`, `eval_cross_mode.py` and `eval_cross_species.py` use the stub backbone at
 120×160; `eval_snr_boundary.py`, `eval_adversarial.py`, `eval_flir_detailed.py` and
-`eval_occlusion_analysis.py` use VMamba-Tiny at 373×548.
+`eval_occlusion_analysis.py` use VMamba-Tiny at 373×548. `eval_difficulty_split.py` uses the stored settings.
 
 `eval.py` (`--checkpoint`, `--devices`, `--save-preds`, `--allow-partial`, `--ablate_alpha`, `--ablate_k`)
 builds the model from `configs/config_hiddenfruits.py` and evaluates on the dataset set there; it always
@@ -226,7 +239,9 @@ The tools refuse two kinds of file:
 
 `evaluate_privacy.py` and `train_privacy.py --resume` load checkpoints in the same strict way.
 `train_privacy.py --thermal-dt` sets the frame spacing for data without `Times/`. By default it is the
-value in the checkpoint, or 0.1; its default dataset, the low-contrast set, needs 0.5.
+value in the checkpoint, or 0.1; its default dataset, the low-contrast set, needs 0.5. Without `--resume`,
+`train_privacy.py --random-backbone` starts a VMamba backbone from random weights. At its end, the script prints
+the `evaluate_privacy.py` command that scores `best.pth` on the person and the fruit test split.
 
 `train_privacy.py` selects `best.pth` by fruit mIoU on `<data-dir>/val.txt`, or on the list given with
 `--val-file`, and then scores it once on the fruit `test.txt` (`Test fruit mIoU:` in the log). It stops if
@@ -245,8 +260,8 @@ slightly for checkpoints whose gate scalar γ is not zero.
 | `tools/viz_physics_maps.py` | Estimated α(x,y) and k(x,y) overlays |
 | `tools/viz_failure_cases.py` | Successful and failed detections, sorted by IoU |
 | `tools/generate_hiddenfruit_viz.py` | RGB, thermal T=0, thermal T=N-1, GT and prediction figure |
-| `tools/generate_qualitative_figures.py` | Multi-row qualitative comparison grid |
-| `tools/generate_sample_viz.py` | Input/output sample thumbnails |
+| `tools/generate_qualitative_figures.py` | Multi-row qualitative comparison grid. Pixels labelled 255 are gray |
+| `tools/generate_sample_viz.py` | Input/output sample thumbnails, with the fruit IoU of each image |
 | `tools/generate_cga_figures.py` | CGA curves: γ trajectory, losses, validation mIoU with and without CGA |
 | `tools/generate_flir_adas_viz.py` | FLIR ADAS qualitative results |
 
@@ -254,8 +269,8 @@ slightly for checkpoints whose gate scalar γ is not zero.
 
 | Script | Purpose | Key Args |
 |--------|---------|----------|
-| `tools/export_edge.py` | Export to ONNX (`<out-dir>/model.onnx`), TorchScript and dynamic INT8, with benchmarks | `--checkpoint`, `--backbone`, `--out-dir`, `--onnx-h`, `--onnx-w` |
-| `tools/jetson_calibrate.py` | INT8 calibration cache for TensorRT (runs on the Jetson) | `--onnx`, `--data-dir`, `--out-cache` |
+| `tools/export_edge.py` | Export to ONNX (`<out-dir>/model.onnx`), TorchScript and dynamic INT8, with benchmarks. The ONNX and TorchScript files take `rgb` and `thermal`; those of a `features` model also take `times` [batch, T] in seconds, strictly increasing, unless `--fixed-times` is given: they are then right only for the `--thermal-dt` stored in the checkpoint | `--checkpoint`, `--backbone`, `--out-dir`, `--onnx-h`, `--onnx-w`, `--fixed-times` |
+| `tools/jetson_calibrate.py` | INT8 calibration cache for TensorRT (runs on the Jetson). Feeds `rgb` and `thermal` only, so a `features` model must be exported with `--fixed-times` | `--onnx`, `--data-dir`, `--out-cache` |
 | `tools/jetson_deploy.sh` | Build FP32/FP16/INT8 TensorRT engines and benchmark them on the Jetson | `--model`, `--backbone`, `--calib-dir`, `--no-profile` |
 
 ---
@@ -564,8 +579,8 @@ These scripts check for that file.
 | `run_ablations.sh [alpha\|k]` | Constant-α and constant-k ablations on KFuji at 128×192 | `datasets/KFuji_HiddenFruits_Ellipse`; `logs/physics_pretrain_flir_combined` | Step 1; step 2 |
 | `run_bboxGT.sh` | The 4 KFuji runs of `run_all_full_res.sh` with box masks and batch size 2 | `datasets/KFuji_HiddenFruits_BBox`; `logs/physics_pretrain_combined`, `logs/physics_pretrain_flir_combined` | Step 1; step 2 |
 | `run_trueGT.sh` | The same 4 runs on the "true GT" variant | `datasets/KFuji_HiddenFruits`; the same two checkpoints | Dataset: not recorded (step 1). Checkpoints: step 2 |
-| `run_loto.sh` | Leave-One-Tree-Out cross-validation on KFuji: 3 folds with temporal PCAF, plus the trivial baselines on each fold | `datasets/KFuji_HiddenFruits`; `logs/physics_pretrain_flir_combined` | Dataset: not recorded (step 1). Checkpoint: step 2 |
-| `run_occ_cgattn.sh` | On `GPU_B`: stub physics model and RGB-only U-Net and DeepLabV3+ on occluded RGB; stub runs with count-guided attention on heat-pulse and passive | `datasets/HiddenFruits_HeatPulse_Occ`, `HiddenFruits_HeatPulse`, `HiddenFruits_Passive` | Step 1 |
+| `run_loto.sh` | Leave-One-Tree-Out cross-validation on KFuji: 3 folds with temporal PCAF, plus the trivial baselines on each fold. If the dataset has a `val.txt`, its samples are pooled into the folds and each fold trains with `--val-file none` | `datasets/KFuji_HiddenFruits`; `logs/physics_pretrain_flir_combined` | Dataset: not recorded (step 1). Checkpoint: step 2 |
+| `run_occ_cgattn.sh` | On `GPU_B`: stub physics model and RGB-only U-Net and DeepLabV3+ on occluded RGB; stub runs with count-guided attention on heat-pulse and passive. The two RGB-only runs train on 120×160 crops; earlier versions ignored that size and used 480×640 | `datasets/HiddenFruits_HeatPulse_Occ`, `HiddenFruits_HeatPulse`, `HiddenFruits_Passive` | Step 1 |
 | `run_ijcv_all.sh [phase0 … phase4]` | Phase 0: V1 data preparation. Phase 1: the two `run_ijcv_eval_*.sh` scripts and the KFuji occlusion analysis. Phase 2: the two `run_ijcv_multiseed_*.sh` scripts. Phase 3: `run_ijcv_temporal_ablation.sh`. Phase 4: `run_ijcv_v1_baselines.sh` | Inputs of the scripts it calls; for phase 1 also `logs/kfuji_vmamba_v5_full/ckpt/s2_epoch_030.pth` and `datasets/KFuji_HiddenFruits` | See the rows of those scripts. KFuji checkpoint: `run_all_full_res.sh`. Dataset: not recorded (step 1) |
 | `run_ijcv_multiseed_flir.sh [person\|vehicle]` | FLIR Person and Vehicle training at 373×548, seeds 42, 43, 44 | `datasets_hr/FLIR_ADAS_Person`, `datasets_hr/FLIR_ADAS_Vehicle`; `logs/physics_pretrain_flir_combined` | Step 1 (FLIR at 373×548); step 2 |
 | `run_ijcv_multiseed_lowcontrast.sh [synthetic\|kfuji]` | Synthetic and KFuji low-contrast training, seeds 42, 43, 44 | `datasets/HiddenFruits_LowContrast`, `datasets/KFuji_HiddenFruits_LowContrast`; `logs/physics_pretrain_flir_combined` | Step 1; step 2 |
@@ -602,7 +617,8 @@ original settings are not recorded.
   It lists the failed steps at the end and exits with code 1. The output of each step is in the
   `logs_phase*.txt` files in the code root.
 - The summaries of phases 0, 2 and 3 print the final test score of a run with a validation split and label
-  it as such. For other runs they print the best score on the split that selected the checkpoint.
+  it as such. For other runs they print the best score on the split that selected the checkpoint. The phase 3
+  summary also gives the mean over the seeds that finished, or none if their scores are of both kinds.
 - When a background job of a phase script fails, the script names the job's log file and stops after the
   other job of the pair has finished.
 - Console output of the phase scripts' background jobs and of the two groups in `run_all_full_res.sh` goes
@@ -686,8 +702,8 @@ pretrained/vmamba/vssmtiny_dp01_ckpt_epoch_292.pth
 ```
 
 If the file is missing, unreadable, or lacks a tensor of the backbone, training stops with an error that says
-which. `--random-backbone` (`tools/train_synthetic.py`) and `--random_backbone` (`train.py`) train from random
-weights instead; `v1_train.py` and `train_privacy.py` without `--resume` have no such option. Evaluation and a run resumed with `--continue` do
+which. `--random-backbone` (`tools/train_synthetic.py`, and `train_privacy.py` without `--resume`) and
+`--random_backbone` (`train.py`, `v1_train.py`) train from random weights instead. Evaluation and a run resumed with `--continue` do
 not need the file. `train.py` uses VMamba-Small by default and expects
 `pretrained/vmamba/vssmsmall_dp03_ckpt_epoch_238.pth`.
 

@@ -70,6 +70,10 @@ def evaluate(model, val_dataset, device, verbose=False):
         times = sample['times'].unsqueeze(0).to(device)
         lbl   = sample['label'].numpy()
         lH, lW = lbl.shape
+        if (lbl == 255).all():
+            # Nothing to score: such an image would otherwise count as not detected
+            print(f'  {sample["fn"]}: no labelled pixel, left out')
+            continue
 
         with torch.backends.cudnn.flags(benchmark=False):
             seg_out = model(rgb, therm, times=times)
@@ -84,10 +88,12 @@ def evaluate(model, val_dataset, device, verbose=False):
         # Per-sample fruit IoU
         tp = np.sum((pred == 1) & (lbl == 1))
         fn = np.sum((pred != 1) & (lbl == 1))
-        fp = np.sum((pred == 1) & (lbl != 1))
+        fp = np.sum((pred == 1) & (lbl != 1) & (lbl != 255))
         denom = tp + fn + fp
         fruit_ious.append(tp / denom if denom > 0 else float('nan'))
 
+    if not all_preds:
+        raise ValueError('No image of this split has a labelled pixel.')
     preds  = np.concatenate(all_preds)
     labels = np.concatenate(all_labels)
     miou, per_cls = compute_miou_per_class(preds, labels, num_classes=2)

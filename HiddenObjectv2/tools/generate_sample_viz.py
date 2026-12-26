@@ -173,7 +173,7 @@ def make_figure(samples_data, title, outpath, ncols=6):
         decay_img  = thermal_decay(therm)
         ov_img     = overlay(rgb, pred)
 
-        # Compute per-sample IoU for annotation (pixels labelled 255 are ignored)
+        # IoU of the fruit class in this image, for the row label (255 is ignored)
         tp = np.sum((pred == 1) & (lbl == 1))
         fn = np.sum((pred != 1) & (lbl == 1))
         fp = np.sum((pred == 1) & (lbl != 1) & (lbl != IGNORE_LABEL))
@@ -190,13 +190,21 @@ def make_figure(samples_data, title, outpath, ncols=6):
                 ax.imshow(img)
             else:
                 ax.imshow(img, cmap=cmap, vmin=vmin, vmax=vmax, interpolation='nearest')
-            ax.axis('off')
+            if col == 0:
+                # Keep the axis of the first panel, without ticks and frame: the row label
+                # is its y-label, which axis('off') would hide
+                ax.set_xticks([])
+                ax.set_yticks([])
+                for spine in ax.spines.values():
+                    spine.set_visible(False)
+            else:
+                ax.axis('off')
             if row == 0:
                 ax.set_title(col_titles[col], fontsize=9, fontweight='bold', pad=4)
 
         # Row label
         short_name = d['name'].replace('BD', 'BD').replace('_inf_', '\n_inf_').replace('_sup_', '\n_sup_')
-        axes[row][0].set_ylabel(f"{d['name']}\nmIoU={iou:.1f}%",
+        axes[row][0].set_ylabel(f"{d['name']}\nIoU (fruit)={iou:.1f}%",
                                 fontsize=7.5, labelpad=4, rotation=0,
                                 ha='right', va='center')
 

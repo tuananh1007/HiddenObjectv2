@@ -10,6 +10,8 @@ controlled heat pulse.  Each sample contains:
     label:        [H, W]           Segmentation ground truth (integer class map).
     T_amb:        scalar            Estimated ambient temperature.
     count_gt:     int               Number of hidden objects in the scene.
+    pixel_size:   [2]              Source pixels per returned pixel in y and x (only with
+                                   return_pixel_size).
     fn:           str               Sample identifier.
 
 Dataset directory structure:
@@ -86,6 +88,18 @@ class ThermalSequenceTrainPre:
             thermal_seq: [T, crop_h, crop_w]   float32 tensor
             label:       [crop_h, crop_w]       int64 tensor
         """
+        return self.apply(rgb, thermal_seq, label)[:3]
+
+    def apply(self, rgb, thermal_seq, label):
+        """
+        Like __call__, with a fourth output that describes the geometry:
+            pixel_size:      (y, x) source pixels per pixel of the rescaled image
+            object_fraction: object pixels in the crop / object pixels in the whole rescaled
+                             image, or None if that image has none. Object pixels are those
+                             labelled neither 0 nor 255. Where a small image is filled up by
+                             reflection, mirrored object pixels count as well, so the
+                             fraction can exceed 1.
+        """
         H, W = rgb.shape[:2]
         T = thermal_seq.shape[0]
 
@@ -101,6 +115,10 @@ class ThermalSequenceTrainPre:
             np.array(_PILImage.fromarray(thermal_seq[t], mode='F').resize((new_w, new_h), _PILImage.BILINEAR))
             for t in range(T)
         ], axis=0)
+
+        def object_pixels(lab):
+            return int(np.count_nonzero((lab != 0) & (lab != 255)))
+        n_objects = object_pixels(label)
 
         # Pad if smaller than crop
         pad_h = max(self.crop_h - new_h, 0)
@@ -121,6 +139,11 @@ class ThermalSequenceTrainPre:
             :, h_off:h_off + self.crop_h, w_off:w_off + self.crop_w
         ]
 
+        geometry = {
+            'pixel_size':      (H / new_h, W / new_w),
+            'object_fraction': object_pixels(label) / n_objects if n_objects else None,
+        }
+
         # Random horizontal flip
         if np.random.rand() > 0.5:
             rgb = np.fliplr(rgb).copy()
@@ -132,7 +155,7 @@ class ThermalSequenceTrainPre:
         rgb = (rgb - self.mean) / self.std
         rgb = rgb.transpose(2, 0, 1)  # HWC → CHW
 
-        return rgb, thermal_resized, label
+        return rgb, thermal_resized, label, geometry
 
 
 class ThermalSequenceValPre:
@@ -191,13 +214,26 @@ class ThermalSequenceDataset(data.Dataset):
                     T_amb is estimated from the frames that are returned, so it
                     carries nothing from frames the control removed.
 
+        count_follows_crop: Multiply the object count by the fraction of the object pixels
+                    that the crop shows (see ThermalSequenceTrainPre.apply). A count of
+                    -1, and the count of an image without object pixels, stay as they are.
+        return_pixel_size: Add 'pixel_size' to every sample.
+                    Both need a preprocess with the method apply(), as
+                    ThermalSequenceTrainPre has.
+
     The time stamps are read from setting['times_root'] if given, else from the
     folder Times/ beside the thermal folder.
     """
 
     def __init__(self, setting: dict, split_name: str, preprocess=None, num_frames: int = 8,
-                 frame_interval: float = 0.1, time_mode: str = 'none'):
+                 frame_interval: float = 0.1, time_mode: str = 'none',
+                 count_follows_crop: bool = False, return_pixel_size: bool = False):
         super().__init__()
+        if (count_follows_crop or return_pixel_size) and not hasattr(preprocess, 'apply'):
+            raise ValueError('count_follows_crop and return_pixel_size need a preprocess that '
+                             'reports its geometry, such as ThermalSequenceTrainPre')
+        self.count_follows_crop = count_follows_crop
+        self.return_pixel_size  = return_pixel_size
         assert split_name in ('train', 'val')
         if not frame_interval > 0:
             raise ValueError(f'frame_interval must be positive, got {frame_interval}')
@@ -266,7 +302,13 @@ class ThermalSequenceDataset(data.Dataset):
                     count_gt = int(f.read().strip())
 
         # ---- Preprocessing ----------------------------------------
-        if self.preprocess is not None:
+        geometry = None
+        if self.count_follows_crop or self.return_pixel_size:
+            rgb, thermal_seq, label, geometry = self.preprocess.apply(rgb, thermal_seq, label)
+            fraction = geometry['object_fraction']
+            if self.count_follows_crop and count_gt >= 0 and fraction is not None:
+                count_gt = count_gt * fraction
+        elif self.preprocess is not None:
             rgb, thermal_seq, label = self.preprocess(rgb, thermal_seq, label)
 
         # ---- Convert to tensors -----------------------------------
@@ -277,7 +319,7 @@ class ThermalSequenceDataset(data.Dataset):
         T_amb_t   = torch.tensor(T_amb, dtype=torch.float32)
         count_t   = torch.tensor(count_gt, dtype=torch.float32)
 
-        return {
+        sample = {
             'data':        rgb_t,        # [3, H, W]
             'thermal_seq': therm_t,      # [T, H, W]
             'times':       times_t,      # [T] seconds
@@ -287,6 +329,9 @@ class ThermalSequenceDataset(data.Dataset):
             'fn':          name,
             'n':           len(self.file_names),
         }
+        if self.return_pixel_size:
+            sample['pixel_size'] = torch.tensor(geometry['pixel_size'], dtype=torch.float32)
+        return sample
 
     def _load_thermal(self, name: str):
         """

@@ -54,13 +54,12 @@ require_path pretrained/vmamba/vssmtiny_dp01_ckpt_epoch_292.pth \
     "ImageNet VMamba-Tiny weights. Training stops without this file."
 preflight_done
 
-# The trainer selects best.pth on <data-dir>/val.txt when that file exists. Here it would do
-# so for every fold, and the file can hold images of the tree that the fold holds out.
+# The trainer selects best.pth on <data-dir>/val.txt when that file exists. Its samples are
+# in the folds, so it can hold images of the tree that a fold holds out: turn that off.
+VAL_ARGS=()
 if [ -e "$DATA_DIR/val.txt" ]; then
-    echo "ERROR: $DATA_DIR/val.txt exists. Every fold would select its checkpoint on it," >&2
-    echo "       and it can hold images of the tree that the fold holds out." >&2
-    echo "       Move the file away, or prepare the folder without --val-split." >&2
-    exit 1
+    VAL_ARGS=(--val-file none)
+    echo "$DATA_DIR/val.txt exists: its samples are pooled into the folds, and each fold trains with --val-file none."
 fi
 
 # ── Generate LOTO splits (idempotent) ──
@@ -76,6 +75,7 @@ for tree in "${TREES[@]}"; do
             --data-dir "$DATA_DIR" \
             --train-file "$DATA_DIR/splits_loto/fold_${tree}/train.txt" \
             --test-file  "$DATA_DIR/splits_loto/fold_${tree}/test.txt" \
+            "${VAL_ARGS[@]}" \
             --backbone vmamba_tiny \
             --stage2-only "$PRETRAIN_CKPT" \
             --stage2-epochs 30 --batch-size 2 \

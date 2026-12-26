@@ -21,6 +21,11 @@ Usage (from Code/HiddenObjectv2/):
         --data-dir datasets/KFuji_HiddenFruits \
         --checkpoint logs/kfuji_vmamba_v6_trueGT/ckpt/best.pth \
         --gpu 0
+
+The backbone, image size and number of frames are those stored in the checkpoint. For a
+checkpoint without stored settings (model_config) they are vmamba_tiny (or the stub, if the
+weights are its), 373 x 548 and 4 frames, unless --backbone, --img-h, --img-w or
+--num-frames say otherwise.
 """
 
 import os
@@ -111,15 +116,29 @@ def apply_threshold_per_image(cooling, label, tau):
 
 # ── Model inference helpers ──────────────────────────────────────────────
 
-def load_model(checkpoint_path, device, backbone='vmamba_tiny',
-               temporal_pcaf=None, num_frames=4,
-               img_h=120, img_w=160):
-    """Rebuild the model of a checkpoint (temporal_pcaf=None: as the checkpoint has it)."""
-    from tools.inspect_checkpoint import load_model_for_eval
-    model, _ = load_model_for_eval(
-        checkpoint_path, device, passes_times=True, num_classes=2, backbone_type=backbone,
-        num_frames=num_frames, img_size=(img_h, img_w), temporal_pcaf=temporal_pcaf)
-    return model, (img_h, img_w), num_frames
+def load_model(checkpoint_path, device, backbone=None, temporal_pcaf=None, num_frames=None,
+               img_h=None, img_w=None):
+    """Rebuild the model of a checkpoint. None for a setting: as stored in the checkpoint,
+    or the default of the module docstring if it stores none.
+
+    Returns (model, (img_h, img_w), num_frames)."""
+    import torch
+    from tools.inspect_checkpoint import get_state_dict, load_model_for_eval
+
+    ckpt = torch.load(checkpoint_path, map_location='cpu')
+    state, _ = get_state_dict(ckpt)
+    stored = ckpt.get('model_config')
+    if stored is None:
+        is_stub = any(k.endswith('backbone.stages.0.0.weight') for k in state)
+        stored = {'backbone_type': 'stub' if is_stub else 'vmamba_tiny',
+                  'num_frames': 4, 'img_size': (373, 548)}
+    img_size = (img_h or stored['img_size'][0], img_w or stored['img_size'][1])
+    model, cfg = load_model_for_eval(
+        checkpoint_path, device, passes_times=True, num_classes=2,
+        backbone_type=backbone or stored['backbone_type'],
+        num_frames=num_frames or stored.get('num_frames') or stored['num_temporal_frames'],
+        img_size=img_size, temporal_pcaf=temporal_pcaf)
+    return model, cfg['img_size'], cfg['num_frames']
 
 
 def load_val_dataset(data_dir, num_frames=4, test_file=None, frame_interval=0.1):
@@ -234,10 +253,15 @@ def main():
                         help='Override test split file')
     parser.add_argument('--gpu', type=int, default=0,
                         help='GPU device ID')
-    parser.add_argument('--img-h', type=int, default=373,
-                        help='Training image height (must match checkpoint, default: 373)')
-    parser.add_argument('--img-w', type=int, default=548,
-                        help='Training image width (must match checkpoint, default: 548)')
+    parser.add_argument('--backbone', default=None,
+                        choices=['stub', 'vmamba_tiny', 'vmamba_small'],
+                        help='Backbone of the checkpoint (default: as stored in it)')
+    parser.add_argument('--num-frames', type=int, default=None,
+                        help='Thermal frames per sample (default: as stored in the checkpoint, else 4)')
+    parser.add_argument('--img-h', type=int, default=None,
+                        help='Input height (default: as stored in the checkpoint, else 373)')
+    parser.add_argument('--img-w', type=int, default=None,
+                        help='Input width (default: as stored in the checkpoint, else 548)')
     parser.add_argument('--n-steps', type=int, default=500,
                         help='Threshold sweep steps')
     args = parser.parse_args()
@@ -345,7 +369,7 @@ def main():
     device = torch.device(f'cuda:{args.gpu}' if torch.cuda.is_available() else 'cpu')
     model, val_hw, num_frames = load_model(
         args.checkpoint, device,
-        backbone='vmamba_tiny', num_frames=4,
+        backbone=args.backbone, num_frames=args.num_frames,
         img_h=args.img_h, img_w=args.img_w,
     )
     dataset = load_val_dataset(args.data_dir, num_frames, args.test_file,

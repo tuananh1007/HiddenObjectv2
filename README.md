@@ -131,7 +131,7 @@ pretrained/vmamba/vssmtiny_dp01_ckpt_epoch_292.pth
 
 The file is an asset of the VMamba v0 classification release: [release page](https://github.com/MzeroMiko/VMamba/releases/tag/%23v0cls), [direct link](https://github.com/MzeroMiko/VMamba/releases/download/%23v0cls/vssmtiny_dp01_ckpt_epoch_292.pth). Keep the file name unchanged.
 
-If the file is missing or does not fit the backbone, training **stops with an error** that names the problem. To train from random weights on purpose, pass `--random-backbone` to `tools/train_synthetic.py` or `--random_backbone` to `train.py`; `train_privacy.py` (without `--resume`) and `v1_train.py` have no such option. Every experiment script that trains a VMamba model checks for the file before it starts; `SKIP_PREFLIGHT=1` turns that check into a warning, but the training itself still stops. Evaluating a checkpoint and resuming with `train.py --continue` or `v1_train.py --continue` do not need the file. Neither does the `stub` backbone.
+If the file is missing or does not fit the backbone, training **stops with an error** that names the problem. To train from random weights on purpose, pass `--random-backbone` to `tools/train_synthetic.py` or `train_privacy.py` (there only without `--resume`), or `--random_backbone` to `train.py` or `v1_train.py`. Every experiment script that trains a VMamba model checks for the file before it starts; `SKIP_PREFLIGHT=1` turns that check into a warning, but the training itself still stops. Evaluating a checkpoint and resuming with `train.py --continue` or `v1_train.py --continue` do not need the file. Neither does the `stub` backbone.
 
 ---
 
@@ -203,7 +203,7 @@ python tools/generate_synthetic_data.py \
 
 #### Options for a sound evaluation
 
-These options are off by default. The commands above build the data as earlier versions did, with two exceptions: FLIR folders now get `Times/` (`--no-times` leaves it out), and synthetic scenes have another border (`--legacy-border` restores the old one). See [Numbers That Differ from Earlier Versions](#numbers-that-differ-from-earlier-versions).
+These options are off by default. The commands above build the data as earlier versions did, with two exceptions: FLIR folders now get `Times/` (`--no-times` leaves it out), and synthetic scenes have another border (`--legacy-border` restores the old one). `tools/prepare_new_datasets.py` also writes its CART and CitrusFarm folders differently by default, see below. See [Numbers That Differ from Earlier Versions](#numbers-that-differ-from-earlier-versions).
 
 ```bash
 # Synthetic data with a validation split, on which the trainer selects its checkpoint.
@@ -235,8 +235,9 @@ python tools/make_loto_splits.py --data-dir datasets/KFuji_HiddenFruits_Ellipse 
 - **FLIR without `--split-by-video`:** every video is cut at 80% of its sequences. Consecutive sequences overlap, so train and test share frames and videos. The two subsets are cut separately, so a Person training sequence can be a Vehicle test sequence. By default, both subsets also label every annotated object, of any class.
 - **FLIR `--val-fraction F`** needs `--split-by-video`. F is a fraction of all videos, and at least one is taken. They come from the training videos; the test videos stay the same.
 - **FLIR frame times:** `--frame-interval` (default 0.5 s) is the time between two annotated frames, which are 15 video frames apart at about 30 fps. It is a nominal value: the images carry no time stamps.
-- **Leave-One-Tree-Out folds:** give the trainer all three lists of a fold with `--train-file`, `--val-file` and `--test-file`. It looks for `val.txt` only in the dataset folder, not in the fold. `scripts/run_loto.sh` builds its folds without validation trees and removes a fold's `val.txt`.
-- **CART:** run `tools/prepare_cart.py` before `tools/prepare_new_datasets.py --dataset cart`, which reads its split lists. Samples in neither list are split by file name, 80% to train, so neighbouring frames of one flight may be on both sides. The tool prints a warning when that happens.
+- **Leave-One-Tree-Out folds:** give the trainer all three lists of a fold with `--train-file`, `--val-file` and `--test-file`. It looks for `val.txt` only in the dataset folder, not in the fold. If the dataset folder has a `val.txt`, its samples are pooled with those of `train.txt` and `test.txt` before the folds are built, so that file can hold images of the held-out tree: for folds without a validation tree, pass `--val-file none`. `scripts/run_loto.sh` builds its folds without validation trees, removes a fold's `val.txt`, and passes `--val-file none` when the dataset folder has a `val.txt`.
+- **CART:** run `tools/prepare_cart.py` before `tools/prepare_new_datasets.py --dataset cart`, which reads its split lists. Samples in neither list are split by file name, 80% to train, so neighbouring frames of one flight may be on both sides. The tool prints a warning when that happens. The labels are land-cover classes without instances, so no `Counts/` is written and the samples do not train the count heads; `--legacy-counts` writes the number of classes in each image, as earlier versions did. The four frames of a sequence are copies of one image: they hold no change over time, the physics loss has no signal on them, and no `Times/` is written. The tool stops if `datasets/CART_HR/Counts` is left from an earlier run and `--legacy-counts` is not given.
+- **CitrusFarm:** `tools/prepare_new_datasets.py --dataset citrusfarm` writes `Times/` from the frame numbers in the file names, with `--citrusfarm-frame-interval` seconds (default 0.1, a 10 Hz camera) between consecutive numbers. The files carry no rate, so set the interval if your frames were thinned out and numbered anew. The tool stops if a name has no frame number or the numbers do not increase; `--citrusfarm-no-times` leaves the folder out, as earlier versions did.
 - **KFuji thermal frames are simulated from the label mask**: a blurred copy of the mask, cooling over time, is added to the near-infrared image (or to the green channel if a sample has none). The label is therefore part of the input, and a high score does not show that hidden fruit can be detected.
 - **Scenes from `tools/generate_synthetic_data.py` have no occluding layer.** `--occlude-rgb` only leaves the fruit out of the RGB image.
 
@@ -275,12 +276,12 @@ datasets/<DatasetName>/
 └── test.txt
 ```
 
-- **`Times/`** holds seconds from the first frame, strictly increasing, one entry per stored thermal frame. Uneven spacing is allowed. Without the file, frames are taken as `--thermal-dt` seconds apart (default 0.1). The physics loss and the `features` encoder use these times. Where the file exists, `--thermal-dt` has no effect. Both trainers and the evaluation tools read them; the evaluation tools take the spacing for samples without the file from the checkpoint. The synthetic generator, the FLIR preparation and the IRTPVC preparation write them; `tools/rescale_thermal_contrast.py` carries them over.
+- **`Times/`** holds seconds from the first frame, strictly increasing, one entry per stored thermal frame. Uneven spacing is allowed. Without the file, frames are taken as `--thermal-dt` seconds apart (default 0.1). The physics loss and the `features` encoder use these times. Where the file exists, `--thermal-dt` has no effect. Both trainers and the evaluation tools read them; the evaluation tools take the spacing for samples without the file from the checkpoint. The synthetic generator and the FLIR, IRTPVC and CitrusFarm preparation write them; `tools/rescale_thermal_contrast.py` carries them over.
   - **Datasets without `Times/`** (downloaded copies, and everything prepared before the tools wrote times) are read as 0.1 s per frame. The low-contrast scenes and the FLIR frames are about 0.5 s apart, so pass `--thermal-dt 0.5` for a copy without `Times/`.
   - **FLIR:** newly prepared folders have `Times/` with 0.5 s between frames, so the FLIR commands below use 0.5 s in the physics loss. The released runs used 0.1 s. To reproduce them, prepare FLIR with `--no-times`.
 - **`Truth/`** is not read by the trainer. It is there to compare predicted α and k maps with the simulated ones.
-- **`val.txt`**: if it exists, `tools/train_synthetic.py` selects `best.pth` on it and scores the test split once, after training. Without it the test split selects the checkpoint, the reported score is biased upwards, and the log says so. `train_privacy.py` does the same with the fruit dataset (`--val-file` names another list) and stops if the validation list shares samples with `train.txt` or `test.txt`; the other trainers only warn about that. `tools/train_rgb_baseline.py` selects and reports in the same way as `tools/train_synthetic.py`. `train.py` does not look for `val.txt`: it uses the split named as `eval_source` in the config, `test.txt` by default.
-- **Label value 255** means "not labelled". The trainers, `eval.py` and the `tools/eval_*.py` scripts ignore such pixels (an exception among the figure tools is under [Known Faults](#known-faults-documented-but-not-fixed)). Fruit must therefore be 1: a mask saved as 0 and 255 is read as background and unlabelled pixels, without any fruit. No preparation tool writes 255.
+- **`val.txt`**: if it exists, `tools/train_synthetic.py` selects `best.pth` on it and scores the test split once, after training. Without it the test split selects the checkpoint, the reported score is biased upwards, and the log says so. `tools/train_rgb_baseline.py` selects and reports in the same way, `train_privacy.py` does so with the fruit dataset, and `train.py` with the list set as `val_source` in its config (by default the `val.txt` of the dataset, if it exists). In the first three, `--val-file` names another list. All four stop if the validation list is empty or shares samples with the training or test list. To train without the validation list although `val.txt` exists, pass `--val-file none` to `tools/train_synthetic.py` or `tools/train_rgb_baseline.py`, or set `val_source = None` in the config of `train.py`; the test split then selects the checkpoint.
+- **Label value 255** means "not labelled". The trainers, `eval.py` and the `tools/eval_*.py` scripts ignore such pixels. `tools/generate_qualitative_figures.py` draws them gray. Fruit must therefore be 1: a mask saved as 0 and 255 is read as background and unlabelled pixels, without any fruit. No preparation tool writes 255.
 
 ---
 
@@ -443,11 +444,17 @@ The original HiddenFruits_Real command was not released; the one above is recons
 | `--w-pde W` | 0.1 | Weight of the physics loss in Stage 2. 0 switches it off |
 | `--time-mode {none,shuffle,reverse,repeat_first,repeat_mean}` | `none` | Control: change the frames of every split and leave their times as they are |
 | `--fix-gamma0` | off | Keep the count-guided gate at zero, which makes it an identity |
-| `--val-file FILE` | `val.txt` if it exists | Split that selects `best.pth` |
+| `--val-file FILE` | `val.txt` if it exists | Split that selects `best.pth`. It must share no sample with the training or test split. `none`: do not use `val.txt`; the test split then selects, with a warning |
+| `--count-follows-crop` | off | Multiply the object count of a training sample by the share of the object pixels that its random crop shows. The target can then be a fraction. Where an image is smaller than the crop it is filled up by reflection, and the mirrored objects count too, so the target can also exceed the stored count. Without it, the target is the count of the whole image. Validation and test are not affected |
+| `--scale-aware-pde` | off | Give the physics loss the pixel size of the randomly rescaled training image, so that α is in pixels² per second of the stored image at every scale. Without it, the pixel size is 1 at every scale. Loss values with and without the flag cannot be compared |
 | `--moco-legacy-init` | off | With `--use-moco`: leave the momentum encoder at its random initialisation when Stage 2 starts, as [earlier versions did](#numbers-that-differ-from-earlier-versions) |
 | `--allow-partial-pretrain` | off | Let `--stage2-only` start although part of the physics encoder is not in the checkpoint |
 | `--random-backbone` | off | Start a VMamba backbone from random weights. Without it, missing ImageNet weights are an error ([Step 5](#step-5--download-the-vmamba-imagenet-weights)) |
 | `--ablate-alpha`, `--ablate-k` | off | Hold the α or the k map constant. With both, the physics loss has nothing to train, so Stage 1 is skipped |
+
+The effect of `--count-follows-crop` and `--scale-aware-pde` on accuracy has not been measured. Both are recorded in the checkpoint, and `--stage2-only` warns if the checkpoint and the run differ in `--scale-aware-pde`.
+
+Training crops each image at its own scale (times 0.75, 1 or 1.25), while validation and test resize the whole image to `--img-h` × `--img-w`. If the first training image has another size than that, the log says at the start by which factor objects change size.
 
 Checkpoints store the model settings (`model_config`), and the evaluation tools rebuild the model from them. The log gives the object IoU (`IoU_fruit`) beside each mIoU.
 
@@ -469,7 +476,9 @@ python tools/train_synthetic.py \
 
 #### The config-driven trainer
 
-**`train.py`** is a separate, config-driven trainer. It takes its dataset, backbone, schedule and log folder from `configs/config_hiddenfruits.py` (by default `datasets/HiddenFruits`, the `v1_small` backbone and 500 epochs) and accepts only `--ablate_alpha`, `--ablate_k`, `--random_backbone`, `-d/--devices`, `-c/--continue`, `--local-rank`, `-p/--port` and `-n/--dataset_name`; the dataset name is ignored. Edit the config to change anything else. It reads `Times/` like the other trainer; samples without it are taken as `thermal_dt` (in the config) seconds per frame. An epoch runs `num_train_imgs // batch_size + 1` iterations, or one pass over the training set if that is shorter. `python tools/generate_synthetic_data.py --n-train 1000 --n-test 200 --height 480 --width 640 --frames 8` writes a set of the configured size to `datasets/HiddenFruits`. Checkpoints are written during Stage 2 only, and a run keeps only its best epoch (`epoch-<N>.pth`, with `epoch-last.pth` linked to it); `--continue <checkpoint>` resumes from one, skipping Stage 1. Runs share one log folder, so move or delete old checkpoints before starting a new run without `--continue`. The checkpoint records the `--ablate_alpha` / `--ablate_k` setting, and a resume with different flags is refused. The `v1_small` backbone loads its ImageNet weights from `pretrained/vmamba/vssmsmall_dp03_ckpt_epoch_238.pth`, or from the file set as `pretrained_model` in the config; a new run stops if the file is missing, unless `--random_backbone` is given. With both ablation flags Stage 1 is skipped, and Stage 2 has as many epochs as otherwise. Unlike `tools/train_synthetic.py`, `train.py` can use several GPUs. `batch_size` in the config is then the batch size of each process, not the total, and BatchNorm statistics are computed per process; the log says so at the start. The logged loss values are averages over the processes.
+**`train.py`** is a separate, config-driven trainer. It takes its dataset, backbone, schedule and log folder from `configs/config_hiddenfruits.py` (by default `datasets/HiddenFruits`, the `v1_small` backbone and 500 epochs) and accepts only `--ablate_alpha`, `--ablate_k`, `--random_backbone`, `-d/--devices`, `-c/--continue`, `--local-rank`, `-p/--port` and `-n/--dataset_name`; the dataset name is ignored. Edit the config to change anything else. It reads `Times/` like the other trainer; samples without it are taken as `thermal_dt` (in the config) seconds per frame. An epoch runs `num_train_imgs // batch_size + 1` iterations, or one pass over the training set if that is shorter. `python tools/generate_synthetic_data.py --n-train 1000 --n-test 200 --height 480 --width 640 --frames 8` writes a set of the configured size to `datasets/HiddenFruits`. Checkpoints are written during Stage 2 only, and a run keeps only its best epoch (`epoch-<N>.pth`, with `epoch-last.pth` linked to it); `--continue <checkpoint>` resumes from one, skipping Stage 1. Runs share one log folder, so move or delete old checkpoints before starting a new run without `--continue`. The checkpoint records the `--ablate_alpha` / `--ablate_k` setting, and a resume with different flags is refused. The `v1_small` backbone loads its ImageNet weights from `pretrained/vmamba/vssmsmall_dp03_ckpt_epoch_238.pth`, or from the file set as `pretrained_model` in the config; a new run stops if the file is missing, unless `--random_backbone` is given. With both ablation flags Stage 1 is skipped, and Stage 2 has as many epochs as otherwise. Unlike `tools/train_synthetic.py`, `train.py` can use several GPUs. `batch_size` in the config is then the batch size of each process, not the total, and BatchNorm statistics are computed per process; the log says so at the start. `sync_bn = True` in the config computes them over all processes with SyncBatchNorm. It needs CUDA, has no effect with one process, and leaves the names and shapes of the weights in a checkpoint as they are; training with it has not been tested. The logged loss values are averages over the processes.
+
+`train.py` selects its best epoch on `val_source` in the config, by default the dataset's `val.txt` if it exists, and then scores that checkpoint once on `eval_source` (`test.txt`), logged as `Test mIoU:`. Without a validation list, `eval_source` selects the epoch, its score is biased upwards, and the log warns about it. The configured `seed` also seeds NumPy and Python's `random`; with several processes each one adds its local rank.
 
 ```bash
 # Single GPU
@@ -543,40 +552,70 @@ python tools/inspect_checkpoint.py logs/compare_heat_pulse_full/ckpt/best.pth
 
 ### Known Faults, Documented but Not Fixed
 
-Training:
+**Behaviour of the released runs that is kept by default.** Each has an option that corrects it:
 
-- **`train.py` on several GPUs:** SyncBatchNorm is selected but no layer of the model uses it, so BatchNorm statistics are computed per process. The batch size in the config is also per process.
-- **`train.py` selects its best epoch on the split named in the config**, `test.txt` by default. The score it reports is then biased upwards. To avoid that, set `eval_source` in the config to a validation list and score the test split with `eval.py`, which reads the same setting.
-- **`train.py` does not seed NumPy**, which the augmentation uses. With `num_workers = 0` in the config, two runs with the same seed differ.
-- **Training and validation scales differ in `tools/train_synthetic.py`:** training crops the image at its own scale (times 0.75 to 1.25), while validation and the final test resize the whole image to `--img-h` × `--img-w`. If the images are larger than the crop, objects are smaller at validation than in training.
-- **Count targets do not follow the crop:** the target is the count of the full image, although the input is a random crop that may show fewer objects. For CART, the stored "count" is the number of classes in the image, not of objects.
-- **Count heads can start at zero:** both end in a ReLU, and a freshly initialised head can output 0 for whole batches, which then give it no gradient. The early count head recovered in all short runs tried, but learns slowly at first. The head in the decoder was not tested.
-- **The pixel size is fixed at 1** in the physics loss, also when an image is randomly rescaled in training. The fitted α therefore changes with the scale: it is in pixels² per second of the rescaled image, not in mm²/s.
-- **`tools/train_rgb_baseline.py` ignores `--img-h` and `--img-w`:** it always trains on 480×640 crops and fills smaller images up by reflection.
+| Default behaviour | Correction |
+|-------------------|------------|
+| The `per_frame` encoder does not use the order of the frames | `--thermal-encoder factored3d` or `features` ([details](#does-the-model-use-time)) |
+| Count targets do not follow the crop: the target is the count of the whole image, although the training input is a random crop that may show fewer objects | `--count-follows-crop` in `tools/train_synthetic.py` |
+| The physics loss takes a pixel size of 1 although training rescales images at random, so the fitted α changes with the scale | `--scale-aware-pde` in `tools/train_synthetic.py` |
+| Without a validation list, the test split selects the checkpoint and its score is biased upwards | Build one with `--n-val` (synthetic), `--val-split` (KFuji), `--split-by-video --val-fraction` (FLIR) or `--n-val-trees` (Leave-One-Tree-Out). The trainers use `val.txt` by themselves; the lists of a fold go to `--val-file`, and `train.py` takes `val_source` from its config |
+| Without a validation list, `tools/eval_tta.py --sweep` compares its settings on the test split, so choosing one tunes it on the test data | A `val.txt` in the dataset, or `--val-file` |
+| `train.py` on several GPUs computes BatchNorm statistics per process | `sync_bn = True` in the config; training with it has not been tested |
+| FLIR train and test share videos and frames, and both subsets label every object | `--split-by-video` and `--class-specific-labels` in `tools/prepare_flir_adas_thermal.py` |
+| `tools/prepare_kfuji.py` uses the green channel if a sample has no infrared channel | `--strict-ir` |
+
+**Still open.** Training:
+
+- **Training and validation scales differ in `tools/train_synthetic.py`:** training crops the image at its own scale (times 0.75, 1 or 1.25), while validation and the final test resize the whole image to `--img-h` × `--img-w`. If the images are larger than the crop, objects are smaller at validation than in training. The log gives the factor.
+- **`train.py` and `train_privacy.py` have neither `--count-follows-crop` nor `--scale-aware-pde`**, although they rescale and crop in the same way. `train_privacy.py --resume` uses a pixel size of 1 without a warning, also for a checkpoint trained with `--scale-aware-pde`.
+- **α is not in mm²/s.** With `--scale-aware-pde` it is in pixels² per second of the stored image, because the size of a pixel in the scene is not known. The Laplacian feature of the `features` encoder is per pixel of the rescaled image, with or without the flag.
+- **The physics loss is a finite-difference approximation.** It takes differences between stored frames, while the synthetic generator integrates in smaller time steps. The residual at the true parameters is therefore not zero. This is a limit of any such loss, not a fault of the generator.
+- **Count heads can start at zero:** both end in a ReLU, and a freshly initialised head can output 0 for whole batches, which then give it no gradient. The early count head recovered in all short runs tried, but learns slowly at first. The head in the decoder started at 0 for a whole batch in about 10 to 16 of 100 seeds on small generated sets. It became active again in every run tried with the default settings, mostly within a few training steps, in two runs only after 60 to 70.
+- **`--w-contrast` without `--use-moco` gives almost no training signal at batch size 2**, the default. The features end in a BatchNorm layer, so at the start of training the embeddings of the two scenes of a batch are exact opposites, and they stay close to that while the learned offset of that layer and the gate scalar γ are small. When the two views of each scene also agree, the loss is practically 0 and has almost no gradient; the log then shows `contrast=0.0000`. It can be larger at times, for example with the `features` encoder. The flag still changes a seeded run, because the second view draws random numbers and updates the BatchNorm statistics. From batch size 3 on the loss is usually larger, but it varies a lot between batches at 3 or 4. Use a larger batch or `--use-moco`. Also, one of the two embeddings is taken after the count-guided gate and the other before it.
+- **`train.py` and `train_privacy.py` leave out the count loss of a whole batch** if one of its samples has no count. `tools/train_synthetic.py` leaves out only that sample.
+- **`v1_train.py`** selects its best epoch on `eval_source`, the test list. It does not seed NumPy or Python's `random`, and with several processes it uses the local rank as the seed and ignores the one in the config.
+- **`tools/train_rgb_baseline.py` validates and tests on images at their own size**, while `tools/train_synthetic.py` resizes them to `--img-h` × `--img-w`. If the images have another size, the two models are compared at different input sizes.
+- **`train_privacy.py`** has no `--val-file none`: move `val.txt` away to train without it. It accepts `--devices` but does not use it.
+- **The TensorBoard value `stage2/contrast_loss`** is the total minus the segmentation loss and the unweighted physics loss, not the contrastive loss. The value in the log is right.
 
 Data and pretraining:
 
-- **Synthetic data:** the generator integrates in small time steps, while the physics loss takes differences between stored frames. The residual at the true parameters is therefore not zero.
-- **Leave-One-Tree-Out splits** are built from `train.txt` and `test.txt` only. For a KFuji folder prepared with `--val-split`, the samples in `val.txt` are in no fold. `scripts/run_loto.sh` stops if the folder holds a `val.txt`, because every fold would select its checkpoint on it and it can hold images of the tree that is held out. A fold trained by hand on such a folder still selects on that file unless `--val-file` names another list.
-- **CART and CitrusFarm folders from `tools/prepare_new_datasets.py`** have no `Times/`, so `--thermal-dt` applies. The CART frames are copies of one image.
-- **`tools/pretrain_physics_unlabeled.py`** uses the training images without a warning if `--split test` is given for a FLIR v2 folder that has no `images_thermal_val`. Names in a split file that have no `Thermal/` file are dropped without a message.
+- **`tools/prepare_cart.py`** still writes the number of classes in the image as the count, or 0 or 1 with `--label-mode binary_nonbg`. This is not a number of objects.
+- **CART folders from `tools/prepare_new_datasets.py`** hold copies of one image as frames. Pixels of the class "unknown" become background, not 255.
+- **CitrusFarm folders** have empty labels and a count of 0 although nothing is annotated. Use them for physics pre-training only: supervised training would learn that there is no object. The frames come from a moving robot, while the physics loss assumes a fixed view.
 
 Evaluation:
 
-- **`tools/eval_tta.py`** scores its settings on the test split. Choosing scales from its `--sweep` table therefore tunes them on the test data.
-- **Exported `features` models** have no input for the frame times. They are right only for the one spacing they were exported with.
-- **`eval.py`, weighted F-measure:** an image without objects scores 1 as soon as one pixel is predicted as background, so false detections in it are not penalised.
-- **`tools/generate_qualitative_figures.py`** counts pixels labelled 255 as background.
-- **`tools/generate_sample_viz.py`** labels the IoU of the fruit class as "mIoU" in its figures.
+- **Detection rates are not comparable between tools** on data with images without objects, see [What Each Score Means](#what-each-score-means).
+- **`tools/eval_difficulty_split.py`** fails with fewer than 4 test images, because the hardest quarter is then empty.
+- **Exported `features` models:** `tools/jetson_calibrate.py` feeds only the RGB and thermal inputs, so INT8 calibration needs an export with `--fixed-times`. These models have not been tested with TensorRT or in the FP16 benchmark of `tools/export_edge.py`.
+- **`tools/export_edge.py`** prints a failed ONNX or TorchScript export but still exits with status 0.
+- **`Test mIoU:` in a `train.py` log is not read by the aggregator:** `tools/aggregate_ijcv_results.py` and the summaries of the experiment scripts look for `Test mIoU:` at the start of a line, while the log of `train.py` puts the date in front of it. For such a log the aggregator would report the validation score, marked `best`, and the script summaries would find no score. All their present inputs are logs of `tools/train_synthetic.py`, which they read correctly.
+- **`tools/generate_sample_viz.py`** has the mIoU of the released runs written into its figure titles (99.90% and 99.81%), whatever the checkpoint files at its fixed paths hold.
+- **`tools/generate_cga_figures.py`** skips epochs whose gate scalar γ is negative, because its pattern for the log has no minus sign.
 
 ### Numbers That Differ from Earlier Versions
 
+- **RGB baselines, crop size:** `tools/train_rgb_baseline.py` now trains on crops of `--img-h` × `--img-w` (default 120×160). It used to ignore both and train on 480×640 crops, filling smaller images up by reflection. This changes the two baseline runs of `scripts/run_occ_cgattn.sh`, which pass 120×160. `--img-h 480 --img-w 640` gives the earlier behaviour.
+- **`train.py` with a `val.txt` in the configured dataset** now selects its best epoch on that list and scores the test list once at the end. It used to select on `eval_source`; `val_source = None` in the config brings that back. A config whose `eval_source` was set to `val.txt` now stops, because the two lists overlap: set it back to `test.txt`.
+- **`train.py` with `num_workers = 0`** gives other results than before, because NumPy and Python's `random` are now seeded from the config. Two such runs with the same seed used to differ. With worker processes (the config has 8) the random numbers are the same as before.
+- **Overlapping validation lists** now stop `tools/train_synthetic.py` and `tools/train_rgb_baseline.py`. They used to print a warning and go on.
+- **CART:** `tools/prepare_new_datasets.py` no longer writes `Counts/`, so training on a newly prepared `CART_HR` has no count loss. `--legacy-counts` writes the earlier files. Folders prepared earlier are read as before.
+- **CitrusFarm:** newly prepared folders have `Times/`. The physics loss changes only for sequences that skip frame numbers, or if `--thermal-dt` or `--citrusfarm-frame-interval` is not 0.1. `--citrusfarm-no-times` gives the earlier folder.
+- **Leave-One-Tree-Out folds** of a folder with a `val.txt` now include its samples, which used to be in no fold.
+- **`eval.py`, weighted F-measure:** images without an object are left out of the mean, and the log says how many. Such an image used to score 1 as soon as one pixel was predicted as background, so the mean was too high. If no image has an object the score is `nan`. Data where every image has an object gives the same score as before.
+- **`tools/eval_tta.py --sweep`** computes its table on `val.txt` if the dataset has one, chooses the best setting there and scores it once on the test split. The table used to show test scores always; `--val-file none` gives that table.
+- **`tools/eval_difficulty_split.py`** takes backbone, image size and number of frames from the checkpoint. It used to evaluate at 373×548 unless `--img-h` and `--img-w` were given, and always with 4 frames, so scores change for checkpoints trained at another size or with another number of frames; `--img-h 373 --img-w 548 --num-frames 4` gives the earlier setting.
+- **`tools/generate_sample_viz.py`** now draws its row labels (sample name and fruit IoU). They were set but hidden, so the figures gain a column of text on the left.
+- **`tools/aggregate_ijcv_results.py`** leaves runs that have a validation split but no final test score out of the mean, the deviation and n of a group with other runs, and warns about them. They used to be averaged with the test scores.
+- **Pretraining on incomplete data:** `--split train` or `--split test` on a FLIR v2 folder without the images of that split stops with an error; `--split test` used to take the training images. An `--extra-dirs` folder without a usable image is an error too, and names in a split file without a `Thermal/` file are counted in a warning.
 - **FLIR runs on newly prepared data:** `tools/prepare_flir_adas_thermal.py` now writes `Times/`, and the physics loss then uses 0.5 s between frames instead of the 0.1 s of the released runs. This applies to the README commands and the experiment scripts alike. `--no-times` gives the earlier folder. Folders prepared earlier are read as before, and at evaluation a `per_frame` model does not use the times.
 - **Synthetic data:** the image border in `tools/generate_synthetic_data.py` is now zero-flux, as in the physics loss. Only `Thermal/` changes, near the border and by about 0.01 °C at most in the scenes checked. `--legacy-border` reproduces the samples of earlier versions exactly.
 - **Runs with `--w-contrast`** (five of the runs in `scripts/run_all_full_res.sh`): when the second thermal view is mirrored, its RGB image is now mirrored too. It used to stay as it was. Runs without the flag are unchanged.
-- **RGB baselines:** `tools/train_rgb_baseline.py` selects `best.pth` on `val.txt` if the dataset has one, or on `--val-file`, and scores it once on the test split. Without a validation list the results are as before, and the log warns that the score is biased.
+- **RGB baselines:** `tools/train_rgb_baseline.py` selects `best.pth` on `val.txt` if the dataset has one, or on `--val-file`, and scores it once on the test split. Without a validation list the test split selects as before, and the log warns that the score is biased.
 - **VMamba runs without the ImageNet weights** used to continue with a random backbone after printing one line. They now stop.
-- **Data with label 255:** the evaluation tools that counted such pixels as fruit or background now ignore them. An image without any labelled pixel is left out and named. Scores on data without 255 do not change.
+- **Data with label 255:** the evaluation tools that counted such pixels as fruit or background now ignore them, including the mean object IoU per image of `tools/eval_cross_material.py` and `tools/eval_cross_species.py`. An image without any labelled pixel is left out and named. Scores on data without 255 do not change.
 - **Pretraining:** `--split all` now uses the training and the test (FLIR: validation) images of LLVIP and FLIR; it used to read only the LLVIP test images or only the FLIR training images. An unreadable still image used to be replaced by zeros and now stops the run, unless `--skip-unreadable` is given.
 - **`train.py` on several GPUs** logs the physics loss of Stage 1 and the segmentation and physics losses of Stage 2 as averages over the processes. They used to be those of the first process. Training is unchanged.
 - **`tools/aggregate_ijcv_results.py`** reads a best mIoU of exactly 1.0000 as 100%. It used to report 1%.
@@ -621,11 +660,30 @@ It reads weights written by `train.py` or by `tools/train_synthetic.py`. The che
 **Metrics reported by `eval.py`:**
 - `mIoU`, `mAcc` — standard segmentation, plus IoU per class
 - `S_α` — structure measure
-- `F_β^w` — weighted F-measure (see [Known Faults](#known-faults-documented-but-not-fixed) for images without objects)
+- `F_β^w` — weighted F-measure. Images without an object are left out, because it is undefined there; the log says how many
 - Count MAE
 - Average latency (ms) on device
 
-The detection rate (IoU > 0) is reported by `tools/eval_snr_boundary.py`.
+### What Each Score Means
+
+The tools do not all average in the same way, so compare scores only between rows with the same definition. "Pooled" means that pixel counts are summed over the split before the IoU is taken, so large objects weigh more. "Per image" means that every image has its own score and the scores are averaged. mIoU is always the mean of the background and the object IoU. An image counts as detected if its object IoU is above 0, that is, if at least one object pixel is found.
+
+| Script | Main score | Detection rate |
+|--------|------------|----------------|
+| `eval.py` | mIoU and mAcc, pooled, over the classes in the config. `S_α` and `F_β^w`: per image | not reported |
+| `evaluate_privacy.py` | mIoU, pooled, for the fruit and the FLIR person split separately; also the mean prediction entropy per image | not reported |
+| `tools/eval_time_controls.py` | Object IoU, pooled; mIoU, pooled, beside it | not reported |
+| `tools/eval_trivial_baseline.py` | mIoU and IoU per class, pooled. With `--extended`, the object IoU comes first | not reported |
+| `tools/eval_tta.py` | mIoU, pooled | not reported |
+| `tools/eval_adversarial.py` | mIoU, pooled, without attack and for each ε | not reported |
+| `tools/eval_cross_mode.py` | mIoU and IoU per class, pooled | not reported |
+| `tools/eval_cross_material.py`, `tools/eval_cross_species.py` | mIoU and object IoU, pooled; also the mean object IoU per image, without images that have neither an object nor a prediction | Over all images. An image without an object counts as not detected |
+| `tools/eval_difficulty_split.py` | mIoU, pooled over the images of each subset. The subsets are ranked by the per-image mIoU of the cooling-rate baseline | not reported |
+| `tools/eval_flir_detailed.py` | mIoU and object IoU, per image. A class that is neither labelled nor predicted in an image scores 1 | Over all images. An image without an object and without a prediction counts as detected |
+| `tools/eval_occlusion_analysis.py` | mIoU, per image; an absent class scores 1. The trivial baseline uses the best threshold for each image | not reported |
+| `tools/eval_snr_boundary.py` | mIoU, per image, over the images with an object; the object IoU for each bin likewise | Over the images with an object only |
+
+`tools/train_synthetic.py` logs the pooled mIoU and object IoU.
 
 ### Specialized Evaluation Scripts
 
@@ -758,6 +816,8 @@ python3 tools/jetson_calibrate.py \
 ```
 
 The image size must be the same in all three commands. The two Jetson tools default to 192×256.
+
+The exported ONNX and TorchScript files have the inputs `rgb` and `thermal`. A model with the `features` encoder has a third one, `times` [batch, T]: float32 seconds, strictly increasing (the file does not check them). `--fixed-times` leaves it out; the file is then right only for frames spaced by the `--thermal-dt` that the model was trained with. INT8 calibration with `tools/jetson_calibrate.py` needs such a file, because it feeds only the first two inputs.
 
 **Latency targets:** ≤ 200% overhead vs. RGB-only baseline.
 

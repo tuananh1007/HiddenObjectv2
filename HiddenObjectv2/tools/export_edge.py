@@ -15,10 +15,16 @@ tool exported a private copy of the model without it, so for a checkpoint whose 
 scalar is not zero (see tools/inspect_checkpoint.py) the mIoU and the exported files
 differ slightly from theirs.
 
-The exported files have two inputs, rgb and thermal, and none for the frame times. A
-model with the 'features' encoder is therefore exported for frames thermal_dt seconds
-apart (the value of the checkpoint), and a warning says so. The mIoU in the report is
-computed with the times of the dataset.
+Inputs of the exported files (ONNX and TorchScript):
+  rgb      [B, 3, H, W]  normalised RGB
+  thermal  [B, T, H, W]  thermal frames in °C
+  times    [B, T]        frame times in seconds, strictly increasing (float32). Only for a
+                         model with the 'features' encoder, the only one that uses them.
+The exported files do not check the times. With --fixed-times a 'features' model has no
+times input: it is exported for frames thermal_dt seconds apart (the value of the
+checkpoint) and is right only for those. tools/jetson_calibrate.py feeds rgb and thermal
+only, so INT8 calibration with it needs --fixed-times. The mIoU in the report is computed
+with the times of the dataset.
 
 Jetson Orin NX deployment notes (printed at end):
   - Use the ONNX file with TensorRT trtexec for FP16/INT8 engine build.
@@ -88,8 +94,8 @@ class FullModel(nn.Module):
         Args:
             rgb:   [B, 3, H, W]  normalised RGB
             therm: [B, T, H, W]  thermal sequence in °C
-            times: [B, T]        frame times in seconds; None (as in the exported
-                                 files) means the checkpoint's thermal_dt apart
+            times: [B, T]        frame times in seconds, used by the 'features' encoder
+                                 only; None means the checkpoint's thermal_dt apart
         Returns:
             seg:   [B, 2, H, W]  class logits (background / fruit)
 
@@ -346,30 +352,54 @@ def benchmark_latency(model, rgb, therm, n_warmup=5, n_runs=20, device='cpu'):
 # ONNX export
 # ---------------------------------------------------------------------------
 
-def export_onnx(model, rgb_example, therm_example, path, opset=17):
+def _register_feature_symbolics():
+    """
+    Teach the tracing ONNX exporter the two operators of the 'features' encoder that it
+    does not know (PyTorch 2.1): asinh, and kthvalue as the last of the k smallest values.
+    """
+    from torch.onnx.symbolic_helper import parse_args
+
+    @parse_args('v')
+    def asinh(g, x):
+        return g.op('Asinh', x)
+
+    @parse_args('v', 'i', 'i', 'b')
+    def kthvalue(g, x, k, dim, keepdim):
+        smallest = g.op('TopK', x, g.op('Constant', value_t=torch.tensor([k])),
+                        axis_i=dim, largest_i=0, sorted_i=1, outputs=2)
+        # A 1-D index keeps the axis, a scalar one drops it
+        last = g.op('Constant', value_t=torch.tensor([k - 1] if keepdim else k - 1))
+        return tuple(g.op('Gather', out, last, axis_i=dim) for out in smallest)
+
+    torch.onnx.register_custom_op_symbolic('aten::asinh', asinh, 11)
+    torch.onnx.register_custom_op_symbolic('aten::kthvalue', kthvalue, 11)
+
+
+def export_onnx(model, rgb_example, therm_example, path, opset=17, times_example=None):
     """
     Export model to ONNX with dynamic batch dimension.
 
-    The model and example tensors must be on the SAME device.
+    The model and example tensors must be on the SAME device. With times_example
+    [B, T] the exported model gets a third input, 'times'.
     For VMamba: call inside _SelectiveScanONNXPatch context so that the CUDA
     selective_scan is replaced by the pure-Python reference implementation,
     which maps to standard ONNX einsum/exp/stack ops.
     """
     model.eval()
+    inputs = {'rgb': rgb_example, 'thermal': therm_example}
+    if times_example is not None:
+        inputs['times'] = times_example
+    _register_feature_symbolics()
     torch.onnx.export(
         model,
-        (rgb_example, therm_example),
+        tuple(inputs.values()),
         path,
         export_params=True,
         opset_version=opset,
         do_constant_folding=True,
-        input_names=['rgb', 'thermal'],
+        input_names=list(inputs),
         output_names=['seg_logits'],
-        dynamic_axes={
-            'rgb':       {0: 'batch'},
-            'thermal':   {0: 'batch'},
-            'seg_logits':{0: 'batch'},
-        },
+        dynamic_axes={name: {0: 'batch'} for name in [*inputs, 'seg_logits']},
     )
     size_mb = os.path.getsize(path) / 1024 / 1024
     return size_mb
@@ -406,9 +436,10 @@ def quantize_dynamic_int8(model_fp32):
 # TorchScript export
 # ---------------------------------------------------------------------------
 
-def export_torchscript(model, rgb_example, therm_example, path):
+def export_torchscript(model, rgb_example, therm_example, path, times_example=None):
     """
-    Trace-based TorchScript export.
+    Trace-based TorchScript export. With times_example [B, T] the traced model takes the
+    frame times as a third argument.
 
     For VMamba backbones, applies the selective_scan patch so that the
     pure-Python ref impl is traced instead of the CUDA extension.
@@ -421,11 +452,12 @@ def export_torchscript(model, rgb_example, therm_example, path):
     """
     model.eval()
     orig_device = next(model.parameters()).device
+    examples = [rgb_example, therm_example] + ([] if times_example is None else [times_example])
     try:
         model.cpu()
         with _PCAFAttentionONNXPatch(), _SelectiveScanONNXPatch(model):
             traced = torch.jit.trace(
-                model, (rgb_example.cpu(), therm_example.cpu()), strict=False)
+                model, tuple(x.cpu() for x in examples), strict=False)
         torch.jit.save(traced, path)
         size_mb = os.path.getsize(path) / 1024 / 1024
         return size_mb, None
@@ -532,6 +564,10 @@ def main():
                         help='"auto" selects CUDA if available, "cpu" forces CPU. '
                              'CPU is recommended for INT8 benchmarking since dynamic '
                              'INT8 quantization runs on CPU regardless.')
+    parser.add_argument('--fixed-times', action='store_true',
+                        help="Export a 'features' model without the input for the frame times, "
+                             'for frames as far apart as the thermal_dt of the checkpoint. '
+                             'No effect on the other thermal encoders, which do not use times')
     args = parser.parse_args()
 
     # Resolve relative paths
@@ -563,9 +599,15 @@ def main():
         args.checkpoint, device, passes_times=True, num_classes=2, backbone_type=args.backbone,
         num_frames=args.num_frames, img_size=(args.img_h, args.img_w))
     model_fp32 = FullModel(trained).eval()
-    if cfg['thermal_encoder'] == 'features':
-        print(f'  WARNING: the exported files have no input for the frame times. They are right '
-              f'only for frames {cfg["thermal_dt"]} s apart.')
+    uses_times    = cfg['thermal_encoder'] == 'features'     # the others ignore the times
+    export_inputs = 'rgb, thermal'
+    if uses_times and args.fixed_times:
+        print(f'  WARNING (--fixed-times): the exported files have no input for the frame times. '
+              f'They are right only for frames {cfg["thermal_dt"]} s apart.')
+    elif uses_times:
+        export_inputs += ', times'
+        print(f'  Inputs of the exported files: {export_inputs} [batch, {args.num_frames}] in '
+              f'seconds (--fixed-times leaves the times out)')
 
     # For VMamba on CPU: selective_scan_cuda is mocked (CPU has no CUDA ext).
     # Permanently patch selective_scan_fn_v1 AND SelectiveScan → selective_scan_ref
@@ -692,11 +734,15 @@ def main():
     print(f'  Moving model to CPU for ONNX tracing (avoids slow_conv3d/OOM)...')
     onnx_rgb_ex   = torch.randn(args.batch_size, 3,               onnx_h, onnx_w)
     onnx_therm_ex = torch.randn(args.batch_size, args.num_frames,  onnx_h, onnx_w)
+    times_ex = None
+    if 'times' in export_inputs:
+        times_ex = (torch.arange(args.num_frames, dtype=torch.float32) * cfg['thermal_dt']
+                    ).repeat(args.batch_size, 1)
     try:
         model_fp32.cpu()
         with _PCAFAttentionONNXPatch(), _SelectiveScanONNXPatch(model_fp32):
             onnx_mb = export_onnx(model_fp32, onnx_rgb_ex, onnx_therm_ex,
-                                  onnx_path, opset=args.onnx_opset)
+                                  onnx_path, opset=args.onnx_opset, times_example=times_ex)
         print(f'  Saved: {onnx_path}  ({onnx_mb:.1f} MB)')
         try:
             import onnx
@@ -765,7 +811,8 @@ def main():
     print('\n--- Step 4: TorchScript export ---')
     ts_path  = os.path.join(args.out_dir, 'model.pt')
     # Use onnx_h/w for tracing (same as ONNX export resolution)
-    ts_mb, ts_err = export_torchscript(model_fp32, onnx_rgb_ex, onnx_therm_ex, ts_path)
+    ts_mb, ts_err = export_torchscript(model_fp32, onnx_rgb_ex, onnx_therm_ex, ts_path,
+                                       times_example=times_ex)
     if ts_err:
         print(f'  TorchScript: FAILED — {ts_err}')
         print('  (Use ONNX + TensorRT for VMamba deployment on Jetson)')
@@ -833,6 +880,9 @@ def main():
         f.write(f'Backbone:     {args.backbone}\n')
         f.write(f'Checkpoint:   {args.checkpoint}\n')
         f.write(f'Input size:   {args.img_h}×{args.img_w} ({args.num_frames} thermal frames)\n')
+        if uses_times:
+            f.write(f'File inputs:  {export_inputs}' + (
+                f' (frames {cfg["thermal_dt"]} s apart)' if args.fixed_times else '') + '\n')
         f.write(f'Parameters:   {total_params:.2f}M\n\n')
         lat_fp32_r = f'{lat_fp32:.1f} ms' if lat_fp32 is not None else 'N/A'
         lat_fp16_r = f'{lat_fp16:.1f} ms' if lat_fp16 is not None else 'N/A'

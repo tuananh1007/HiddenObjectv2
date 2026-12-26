@@ -25,6 +25,12 @@ Usage (from Code/HiddenObjectv2/):
 
   # Sweep all TTA configs and print comparison table
   python tools/eval_tta.py ... --sweep
+
+Which split --sweep uses. With a validation list (--val-file, or <data-dir>/val.txt if it
+exists) the table is computed on it, the setting with the highest mIoU is chosen (the first
+one of equals) and the test split is scored once with that setting. Without one, or with
+--val-file none, the table is computed on the test split and a warning says so. Without
+--sweep nothing is chosen, and the test split is scored with the setting given.
 """
 
 import os
@@ -143,6 +149,10 @@ def main():
                         help='Comma-separated scale factors, e.g. 0.75,1.0,1.25')
     parser.add_argument('--sweep',       action='store_true',
                         help='Sweep multiple TTA configurations and print a comparison table')
+    parser.add_argument('--val-file',    default=None,
+                        help='Validation split file on which --sweep chooses the setting that is '
+                             'then scored on the test split (default: <data-dir>/val.txt if it '
+                             'exists). "none": sweep on the test split')
     args = parser.parse_args()
 
     # Resolve relative paths
@@ -150,6 +160,17 @@ def main():
         args.data_dir = os.path.join(_ROOT, args.data_dir)
     if not os.path.isabs(args.checkpoint):
         args.checkpoint = os.path.join(_ROOT, args.checkpoint)
+    if args.val_file is not None and args.val_file != 'none':
+        if not args.sweep:
+            parser.error('--val-file is only used with --sweep: without it no setting is chosen')
+        if not os.path.isabs(args.val_file):
+            args.val_file = os.path.join(_ROOT, args.val_file)
+        if not os.path.isfile(args.val_file):
+            parser.error(f'--val-file {args.val_file} does not exist')
+    elif args.val_file is None and args.sweep:
+        default_val = os.path.join(args.data_dir, 'val.txt')
+        args.val_file = default_val if os.path.isfile(default_val) else 'none'
+    use_val = args.sweep and args.val_file != 'none'
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f'Device: {device}')
@@ -178,11 +199,28 @@ def main():
     mean = [0.485, 0.456, 0.406]
     std  = [0.229, 0.224, 0.225]
     pre  = ThermalSequenceValPre(mean=mean, std=std)
-    val_ds = ThermalSequenceDataset(
-        setting=setting, split_name='val',
-        preprocess=pre, num_frames=args.num_frames, frame_interval=cfg['thermal_dt'],
-    )
-    print(f'Val samples: {len(val_ds)}\n')
+
+    def split_dataset(split_file):
+        return ThermalSequenceDataset(
+            setting={**setting, 'eval_source': split_file}, split_name='val',
+            preprocess=pre, num_frames=args.num_frames, frame_interval=cfg['thermal_dt'],
+        )
+
+    test_ds = split_dataset(setting['eval_source'])
+    if use_val:
+        sweep_ds = split_dataset(args.val_file)
+        if len(sweep_ds) == 0:
+            sys.exit(f'ERROR: the validation list {args.val_file} is empty')
+        shared = sorted(set(sweep_ds.file_names) & set(test_ds.file_names))
+        if shared:
+            sys.exit(f'ERROR: {len(shared)} sample(s) of the validation list {args.val_file} are '
+                     f'also in {setting["eval_source"]}, e.g. {", ".join(shared[:3])}. Give another '
+                     f'list with --val-file, or --val-file none to sweep on the test split.')
+        print(f'Validation samples: {len(sweep_ds)} ({args.val_file})')
+        print(f'Test samples: {len(test_ds)}\n')
+    else:
+        sweep_ds = test_ds
+        print(f'Val samples: {len(test_ds)}\n')
 
     if args.sweep:
         # ---------------------------------------------------------------
@@ -195,14 +233,27 @@ def main():
             ('Flip + Scale [0.75,1.0,1.25]', True,  [0.75, 1.0, 1.25]),
             ('Flip + Scale [0.9,1.0,1.1]',   True,  [0.9, 1.0, 1.1]),
         ]
+        if use_val:
+            print('Sweep on the validation split:')
         print(f'{"Config":<40}  {"mIoU":>7}  {"Passes":>7}  {"Time":>7}')
         print('-' * 70)
+        best = None      # (mIoU, name, flip, scales)
         for name, use_tta, scales in configs:
             n_passes = len(scales) * (2 if use_tta else 1)
             t0 = time.perf_counter()
-            miou = evaluate(model, val_ds, device, tta=use_tta, tta_scales=scales)
+            miou = evaluate(model, sweep_ds, device, tta=use_tta, tta_scales=scales)
             elapsed = time.perf_counter() - t0
             print(f'{name:<40}  {miou*100:>6.2f}%  {n_passes:>7d}  {elapsed:>5.1f}s')
+            if best is None or miou > best[0]:
+                best = (miou, name, use_tta, scales)
+        if use_val:
+            val_miou, name, use_tta, scales = best
+            test_miou = evaluate(model, test_ds, device, tta=use_tta, tta_scales=scales)
+            print(f'\nChosen on the validation split: {name}  (validation mIoU = {val_miou*100:.2f}%)')
+            print(f'Test mIoU with this setting = {test_miou*100:.2f}%')
+        else:
+            print('WARNING: this table is computed on the test split, so the score of a setting '
+                  'chosen from it is biased upwards. Choose it on a validation list (--val-file).')
     else:
         # ---------------------------------------------------------------
         # Single evaluation
@@ -212,7 +263,7 @@ def main():
         print(f'TTA: {"on" if args.tta else "off"}  '
               f'scales={tta_scales}  passes/sample={n_passes}')
         t0   = time.perf_counter()
-        miou = evaluate(model, val_ds, device, tta=args.tta, tta_scales=tta_scales)
+        miou = evaluate(model, test_ds, device, tta=args.tta, tta_scales=tta_scales)
         elapsed = time.perf_counter() - t0
         print(f'\nmIoU = {miou*100:.2f}%  ({elapsed:.1f}s total)')
 

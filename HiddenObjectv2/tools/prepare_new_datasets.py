@@ -3,8 +3,14 @@ Prepare IRTPVC, CART, and CitrusFarm datasets for training at 373×548 resolutio
 
 IRTPVC:  Pulsed thermography, 256×320, 32 frames → resize to 373×548, subsample to 8 frames
          (log-spaced from the first to the last frame; Times/<name>.npy holds their times)
-CART:    Aerial RGB-Thermal, 960×600, single frame → resize to 373×548, duplicate to T=4
-CitrusFarm: LWIR orchard, 640×512, individual frames → stack T=8 consecutive, resize to 373×548
+CART:    Aerial RGB-Thermal, 960×600, single frame → resize to 373×548, duplicate to T=4.
+         The copies hold no change over time, so no Times/ is written. No Counts/ either: the
+         labels are land-cover classes, not objects (see prepare_cart); --legacy-counts writes
+         the number of classes in each image, as earlier versions did
+CitrusFarm: LWIR orchard, 640×512, individual frames → stack T=8 consecutive, resize to 373×548.
+         Times/<name>.npy follows from the frame numbers in the file names and
+         --citrusfarm-frame-interval; --citrusfarm-no-times writes no Times/, as earlier
+         versions did
 
 Usage (from Code/HiddenObjectv2/):
     python tools/prepare_new_datasets.py --dataset irtpvc --irtpvc-frame-interval <seconds>
@@ -13,6 +19,7 @@ Usage (from Code/HiddenObjectv2/):
 """
 
 import os
+import re
 import sys
 import argparse
 import numpy as np
@@ -129,12 +136,23 @@ def prepare_irtpvc(src_dir, dst_dir, num_frames=8, frame_interval=1.0):
 # ---------------------------------------------------------------------------
 # CART: Resize + frame duplication for temporal compatibility
 # ---------------------------------------------------------------------------
-def prepare_cart(raw_dir, dst_dir, num_frames=4):
-    """Resize CART from 960×600 to 373×548, duplicate single frame to T=num_frames."""
+def prepare_cart(raw_dir, dst_dir, num_frames=4, legacy_counts=False):
+    """Resize CART from 960×600 to 373×548, duplicate single frame to T=num_frames.
+
+    No object counts are written by default. The CART masks are semantic, without instances,
+    and most of the classes that become foreground here are land cover: bare ground, rocky
+    terrain, road, shrubs, trees and water, beside structures, vehicles and person. Neither
+    the number of classes nor the number of connected regions counts objects: adjoining trees
+    are one region, and a road that a tree covers in the middle is two. Without a count file
+    the trainers leave a sample out of the count losses.
+
+    legacy_counts writes the number of foreground classes in the image to Counts/ instead.
+    """
     os.makedirs(os.path.join(dst_dir, 'RGB'), exist_ok=True)
     os.makedirs(os.path.join(dst_dir, 'Thermal'), exist_ok=True)
     os.makedirs(os.path.join(dst_dir, 'Label'), exist_ok=True)
-    os.makedirs(os.path.join(dst_dir, 'Counts'), exist_ok=True)
+    if legacy_counts:
+        os.makedirs(os.path.join(dst_dir, 'Counts'), exist_ok=True)
 
     color_dir = os.path.join(raw_dir, 'color')
     therm_dir = os.path.join(raw_dir, 'thermal16')
@@ -204,10 +222,11 @@ def prepare_cart(raw_dir, dst_dir, num_frames=4):
             binary = ((ann_arr > 1) & (ann_arr != 8)).astype(np.uint8)  # exclude sky (8)
             Image.fromarray(binary).save(os.path.join(dst_dir, 'Label', f'{name}.png'))
 
-            # Count: number of unique foreground classes present
-            fg_classes = set(ann_arr[binary > 0].tolist())
-            with open(os.path.join(dst_dir, 'Counts', f'{name}.txt'), 'w') as f:
-                f.write(str(len(fg_classes)))
+            if legacy_counts:
+                # Number of unique foreground classes present
+                fg_classes = set(ann_arr[binary > 0].tolist())
+                with open(os.path.join(dst_dir, 'Counts', f'{name}.txt'), 'w') as f:
+                    f.write(str(len(fg_classes)))
 
         # Assign to split (mask_name matches train.txt/test.txt entries)
         if mask_name in train_mask_names:
@@ -242,22 +261,50 @@ def prepare_cart(raw_dir, dst_dir, num_frames=4):
               '           Neighbouring frames of one flight may then be on both sides, and '
               'the test score is optimistic.\n'
               '           Run tools/prepare_cart.py first to use the split of the dataset.')
+    if legacy_counts:
+        print('  Counts/ holds the number of classes in each image (--legacy-counts), not of '
+              'objects.')
+    else:
+        print('  No Counts/ written: the labels are land-cover classes without instances, so '
+              'they give no object count.\n'
+              '  The trainers leave these samples out of the count losses.')
+    print(f'  CAUTION: the {num_frames} frames of every sequence are copies of one image. They hold '
+          'no change over time,\n'
+          '           so the physics loss has no signal on them (it is lowest at '
+          'alpha = k = 0). No Times/ written.')
 
 
 # ---------------------------------------------------------------------------
 # CitrusFarm: Stack consecutive frames into temporal sequences
 # ---------------------------------------------------------------------------
-def prepare_citrusfarm(src_dir, dst_dir, num_frames=8, stride=4):
+def frame_numbers(files):
+    """The numbers in <sequence>_frame_<number>.npy file names, as an int array.
+
+    They must increase in the order given; ValueError otherwise, or if a name has no number.
+    """
+    advice = 'so the frame times are unknown. Pass --citrusfarm-no-times to write no Times/'
+    numbers = []
+    for f in files:
+        match = re.search(r'_frame_([0-9]+)\.npy$', f)
+        if match is None:
+            raise ValueError(f'{f} is not named <sequence>_frame_<number>.npy, {advice}')
+        numbers.append(int(match.group(1)))
+        if len(numbers) > 1 and numbers[-1] <= numbers[-2]:
+            raise ValueError(f'the frame numbers do not increase in file-name order at {f}, {advice}')
+    return np.array(numbers)
+
+
+def prepare_citrusfarm(src_dir, dst_dir, num_frames=8, stride=4, frame_interval=0.1,
+                       write_times=True):
     """Stack consecutive CitrusFarm thermal frames into T=num_frames sequences.
+
+    frame_interval is the time in seconds between two frames whose numbers differ by one.
+    Each sample's Times/<name>.npy holds the seconds from its first frame, taken from the
+    frame numbers, so missing frames give longer steps. write_times=False writes no Times/.
 
     Since there are no labels, we create pseudo-labels (all zeros) and mark
     this as an unlabeled dataset for physics pretraining only.
     """
-    os.makedirs(os.path.join(dst_dir, 'RGB'), exist_ok=True)
-    os.makedirs(os.path.join(dst_dir, 'Thermal'), exist_ok=True)
-    os.makedirs(os.path.join(dst_dir, 'Label'), exist_ok=True)
-    os.makedirs(os.path.join(dst_dir, 'Counts'), exist_ok=True)
-
     therm_dir = os.path.join(src_dir, 'Thermal')
     all_files = sorted([f for f in os.listdir(therm_dir) if f.endswith('.npy')])
 
@@ -272,8 +319,22 @@ def prepare_citrusfarm(src_dir, dst_dir, num_frames=8, stride=4):
         else:
             seq_groups['default'].append(f)
 
+    # Read before anything is written, so that a bad file name leaves no partial folder
+    seq_numbers = {}
+    if write_times:
+        seq_numbers = {prefix: frame_numbers(sorted(files))
+                       for prefix, files in seq_groups.items()}
+
+    os.makedirs(os.path.join(dst_dir, 'RGB'), exist_ok=True)
+    os.makedirs(os.path.join(dst_dir, 'Thermal'), exist_ok=True)
+    os.makedirs(os.path.join(dst_dir, 'Label'), exist_ok=True)
+    os.makedirs(os.path.join(dst_dir, 'Counts'), exist_ok=True)
+    if write_times:
+        os.makedirs(os.path.join(dst_dir, 'Times'), exist_ok=True)
+
     train_names = []
     test_names = []
+    n_uneven = 0        # sequences whose frame numbers are not consecutive
 
     # Load original splits to determine train/test per sequence
     train_set = set()
@@ -313,6 +374,12 @@ def prepare_citrusfarm(src_dir, dst_dir, num_frames=8, stride=4):
             # Name: seq prefix + start index
             seq_name = f'{seq_prefix}_s{start:05d}'
             np.save(os.path.join(dst_dir, 'Thermal', f'{seq_name}.npy'), therm_seq)
+            if write_times:
+                offsets = seq_numbers[seq_prefix][start:start + num_frames]
+                offsets = offsets - offsets[0]
+                n_uneven += int(offsets[-1] != num_frames - 1)
+                np.save(os.path.join(dst_dir, 'Times', f'{seq_name}.npy'),
+                        (offsets * frame_interval).astype(np.float32))
 
             # Pseudo-RGB from first frame (grayscale → 3ch)
             t0 = frames[0]
@@ -347,7 +414,19 @@ def prepare_citrusfarm(src_dir, dst_dir, num_frames=8, stride=4):
     print(f'\n  CitrusFarm ready: {dst_dir}/')
     print(f'  Total sequences: {total_seqs}')
     print(f'  Train: {len(train_names)}  Test: {len(test_names)}')
+    if write_times:
+        print(f'  Times/ written: {frame_interval:g} s assumed between consecutive frame numbers; '
+              f'{n_uneven} of {total_seqs} sequences skip numbers and have longer steps')
+    else:
+        print('  No Times/ written (--citrusfarm-no-times)')
     print(f'  NOTE: No labels available — use for physics pretraining only (PDE loss)')
+
+
+def refuse_stale_files(folder, reason, advice):
+    """Stop if folder exists from an earlier run: this run would not replace it."""
+    if os.path.exists(folder):
+        raise SystemExit(f'{folder} exists from an earlier run, and the loader would still read '
+                         f'it, although {reason}. Delete it{advice}.')
 
 
 def main():
@@ -359,9 +438,30 @@ def main():
                              'write Times/. The default 1.0 is a placeholder, not a measured '
                              'value: set it to the real acquisition interval before reading '
                              'anything physical into alpha and k.')
+    parser.add_argument('--legacy-counts', action='store_true',
+                        help='CART: write the number of classes in each image to Counts/, as '
+                             'earlier versions did (default: no Counts/, because the labels are '
+                             'land-cover classes and not objects)')
+    parser.add_argument('--citrusfarm-frame-interval', type=float, default=0.1, metavar='SECONDS',
+                        help='CitrusFarm: seconds between two frames whose numbers differ by one, '
+                             'used to write Times/ (default 0.1: the thermal camera records at '
+                             '10 Hz). Set it if the frames were thinned out and numbered anew')
+    parser.add_argument('--citrusfarm-no-times', action='store_true',
+                        help='CitrusFarm: write no Times/ folder, as earlier versions did')
     args = parser.parse_args()
     if not (np.isfinite(args.irtpvc_frame_interval) and args.irtpvc_frame_interval > 0):
         parser.error('--irtpvc-frame-interval must be a positive number of seconds')
+    if not (np.isfinite(args.citrusfarm_frame_interval) and args.citrusfarm_frame_interval > 0):
+        parser.error('--citrusfarm-frame-interval must be a positive number of seconds')
+
+    cart_dir       = os.path.join(_ROOT, 'datasets', 'CART_HR')
+    citrusfarm_dir = os.path.join(_ROOT, 'datasets', 'CitrusFarm_HR')
+    if args.dataset in ('cart', 'all') and not args.legacy_counts:
+        refuse_stale_files(os.path.join(cart_dir, 'Counts'), 'CART has no object counts',
+                           ', or pass --legacy-counts to write it again')
+    if args.dataset in ('citrusfarm', 'all') and args.citrusfarm_no_times:
+        refuse_stale_files(os.path.join(citrusfarm_dir, 'Times'),
+                           '--citrusfarm-no-times is given', '')
 
     if args.dataset in ('irtpvc', 'all'):
         print('=== Preparing IRTPVC ===')
@@ -376,17 +476,20 @@ def main():
         print('\n=== Preparing CART ===')
         prepare_cart(
             raw_dir=os.path.join(_ROOT, 'datasets', 'CART_raw', 'labeled_rgbt_pairs'),
-            dst_dir=os.path.join(_ROOT, 'datasets', 'CART_HR'),
+            dst_dir=cart_dir,
             num_frames=4,
+            legacy_counts=args.legacy_counts,
         )
 
     if args.dataset in ('citrusfarm', 'all'):
         print('\n=== Preparing CitrusFarm ===')
         prepare_citrusfarm(
             src_dir=os.path.join(_ROOT, 'datasets', 'CitrusFarm', 'CitrusFarm_processed'),
-            dst_dir=os.path.join(_ROOT, 'datasets', 'CitrusFarm_HR'),
+            dst_dir=citrusfarm_dir,
             num_frames=8,
             stride=4,
+            frame_interval=args.citrusfarm_frame_interval,
+            write_times=not args.citrusfarm_no_times,
         )
 
 

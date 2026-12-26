@@ -73,16 +73,32 @@ echo ""
 echo "mIoU summary:"
 echo "  test:      final test score (run with a validation split)"
 echo "  selection: best score on the split that selected the checkpoint"
+echo "  mean:      over the seeds that finished; none if their scores are of both kinds"
 echo "  Pretrain      | s42    | s43    | s44    | mean"
 for VARIANT in nopretrain flirpretrain; do
     MIOU_LIST=""
-    SUM=0; N=0
+    FINISHED=()       # scores of the seeds that finished
+    KINDS=""          # their kinds, each named once
     for SEED in 42 43 44; do
         LOG="logs/hiddenfruit_real_${VARIANT}_seed${SEED}/train.log"
         read -r SCORE KIND <<< "$(read_score "$LOG")"
-        MIOU_LIST="$MIOU_LIST $SCORE ($KIND)"
+        if [ "$SCORE" = "?" ]; then
+            MIOU_LIST="$MIOU_LIST ? (no score) |"
+        elif grep -q "Training complete" "$LOG"; then
+            MIOU_LIST="$MIOU_LIST $SCORE ($KIND) |"
+            FINISHED+=("$SCORE")
+            case " $KINDS " in *" $KIND "*) ;; *) KINDS="${KINDS:+$KINDS }$KIND" ;; esac
+        else
+            MIOU_LIST="$MIOU_LIST $SCORE ($KIND, unfinished) |"
+        fi
     done
-    echo "  $VARIANT | $MIOU_LIST"
+    case "$KINDS" in
+        "")   MEAN="none (no finished run)" ;;
+        *" "*) MEAN="none (scores of both kinds)" ;;
+        *)    MEAN="$(printf '%s\n' "${FINISHED[@]}" \
+                      | LC_ALL=C awk '{ s += $1 } END { printf "%.4f", s / NR }') ($KINDS, n=${#FINISHED[@]})" ;;
+    esac
+    echo "  $VARIANT |$MIOU_LIST $MEAN"
 done
 echo "  citrusfarm    | (see hiddenfruit_real_seed42/43/44)"
 echo "========================================================"
