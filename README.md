@@ -452,7 +452,7 @@ The original HiddenFruits_Real command was not released; the one above is recons
 | `--random-backbone` | off | Start a VMamba backbone from random weights. Without it, missing ImageNet weights are an error ([Step 5](#step-5--download-the-vmamba-imagenet-weights)) |
 | `--ablate-alpha`, `--ablate-k` | off | Hold the α or the k map constant. With both, the physics loss has nothing to train, so Stage 1 is skipped |
 
-The effect of `--count-follows-crop` and `--scale-aware-pde` on accuracy has not been measured. Both are recorded in the checkpoint, and `--stage2-only` warns if the checkpoint and the run differ in `--scale-aware-pde`.
+The effect of `--count-follows-crop` and `--scale-aware-pde` on accuracy has not been measured. Both options are recorded in the checkpoint, and `--stage2-only` warns if the checkpoint and the run differ in `--scale-aware-pde`. `scripts/run_scale_aware_pde.sh` is there to measure the effect of `--scale-aware-pde`: it trains the heat-pulse run and the KFuji v5 run of `scripts/run_all_full_res.sh` with and without the option for seeds 42, 43 and 44, and prints the scores, the spread between seeds and the difference for each seed. Only the heat-pulse frames are simulated heat conduction; the KFuji frames are simulated from the label mask, so that part shows whether the option costs accuracy on KFuji, not whether α is more correct.
 
 Training crops each image at its own scale (times 0.75, 1 or 1.25), while validation and test resize the whole image to `--img-h` × `--img-w`. If the first training image has another size than that, the log says at the start by which factor objects change size.
 
@@ -507,6 +507,8 @@ bash scripts/run_ijcv_temporal_ablation.sh  # T=1,2,4,8 ablation (T=1,2,4 on FLI
 # Not part of run_ijcv_all.sh
 bash scripts/run_all_full_res.sh            # KFuji (VMamba); HeatPulse, Passive and FLIR (stub)
 bash scripts/run_ablations.sh               # PhysicsEncoder ablations: constant α, constant k
+bash scripts/run_scale_aware_pde.sh         # Heat-pulse and KFuji with and without
+                                            # --scale-aware-pde (3 seeds each)
 bash scripts/run_all_phases.sh              # HiddenFruits_Real: zero-shot evaluation, T=8 runs
                                             # (3 seeds), temporal and pre-training ablations,
                                             # transfer to FLIR Person and KFuji

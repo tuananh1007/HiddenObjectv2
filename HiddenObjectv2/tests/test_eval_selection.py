@@ -351,22 +351,30 @@ open(folder + '/train.log', 'w').write(text)
 '''
 
 
-def _phase3(root, logs):
-    """Runs the script in a copy of scripts/ with a stand-in for python; returns the rows of
-    its table and the commands it ran."""
+def _run_script(root, script, logs, *args):
+    """Runs a script in a copy of scripts/ with a stand-in for python, which writes logs[name]
+    as the train.log of the run whose log folder is called name; returns all the script
+    printed and the commands it ran."""
     shutil.copytree(os.path.join(ROOT, 'scripts'), root / 'scripts')
     (root / 'logtext').mkdir()
     for name, text in logs.items():
-        (root / 'logtext' / f'hiddenfruit_real_{name}').write_text(text)
+        (root / 'logtext' / name).write_text(text)
     python = root / 'fake_python'
     python.write_text(FAKE_PYTHON.format(python=sys.executable))
     python.chmod(0o755)
     env = dict(os.environ, PYTHON=str(python), GPU_A='0', GPU_B='0', SKIP_PREFLIGHT='1')
-    out = subprocess.run(['bash', str(root / 'scripts' / 'run_phase3_pretrain_ablation.sh')], env=env,
+    out = subprocess.run(['bash', str(root / 'scripts' / script), *args], env=env,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding='utf-8', timeout=60)
     assert out.returncode == 0, out.stdout
-    rows = {line.split('|')[0].strip(): line.split('|')[1:] for line in out.stdout.splitlines() if '|' in line}
-    return {k: [c.strip() for c in v] for k, v in rows.items()}, (root / 'commands.txt').read_text()
+    return out.stdout, (root / 'commands.txt').read_text()
+
+
+def _phase3(root, logs):
+    """The rows of the script's table and the commands it ran."""
+    text, commands = _run_script(root, 'run_phase3_pretrain_ablation.sh',
+                                 {f'hiddenfruit_real_{name}': log for name, log in logs.items()})
+    rows = {line.split('|')[0].strip(): line.split('|')[1:] for line in text.splitlines() if '|' in line}
+    return {k: [c.strip() for c in v] for k, v in rows.items()}, commands
 
 
 def test_phase3_summary_has_a_mean(tmp_path):
@@ -390,6 +398,87 @@ def test_phase3_summary_does_not_mix_kinds(tmp_path):
     assert rows['nopretrain'] == ['0.6000 (selection)', '0.5000 (test)', '? (no score)',
                                   'none (scores of both kinds)']
     assert rows['flirpretrain'][-1] == 'none (no finished run)'
+
+
+def _scale_aware(root, logs, *args):
+    """The rows of the tables of scripts/run_scale_aware_pde.sh by dataset, the commands it
+    ran and all it printed. logs: '<dataset>_<variant>_seed<seed>' -> text of the train.log."""
+    text, commands = _run_script(root, 'run_scale_aware_pde.sh', {
+        '{0}_pde_{1}'.format(*name.split('_', 1)): log for name, log in logs.items()}, *args)
+    tables, dataset = {}, None
+    for line in text.split('Summary:')[1].splitlines():
+        if line.endswith(', mIoU:'):
+            dataset = line.split(',')[0]
+        elif '|' in line and dataset:
+            cells = [c.strip() for c in line.split('|')]
+            tables.setdefault(dataset, {})[cells[0]] = cells[1:]
+    return tables, commands, text
+
+
+# The runs of scripts/run_all_full_res.sh that the comparison repeats
+HEATPULSE_RUN = ('tools/train_synthetic.py --data-dir datasets/HiddenFruits_HeatPulse --backbone stub '
+                 '--stage1-epochs 20 --stage2-epochs 30 --batch-size 8 --img-h 120 --img-w 160 '
+                 '--num-workers 4 --val-every 5').split()
+KFUJI_RUN = ('tools/train_synthetic.py --data-dir datasets/KFuji_HiddenFruits_Ellipse --backbone vmamba_tiny '
+             '--stage2-only logs/physics_pretrain_combined/physics_encoder.pth --stage2-epochs 30 '
+             '--batch-size 4 --img-h 373 --img-w 548 --lr 6e-5 --num-workers 4 --val-every 5').split()
+
+
+def test_scale_aware_script_compares_the_two_variants(tmp_path):
+    logs = {f'heatpulse_{v}_seed{s}': FINISHED.format('0.9900')
+            for v in ('default', 'scaleaware') for s in (42, 43, 44)}
+    logs.update({
+        'kfuji_default_seed42': WITH_VAL.format('0.9000', '0.6000'),
+        'kfuji_default_seed43': WITH_VAL.format('0.9000', '0.6100'),
+        'kfuji_default_seed44': WITH_VAL.format('0.9000', '0.6200'),
+        'kfuji_scaleaware_seed42': WITH_VAL.format('0.9000', '0.6300'),
+        'kfuji_scaleaware_seed43': WITH_VAL.format('0.9000', '0.6000'),
+        'kfuji_scaleaware_seed44': STOPPED.format('0.9500')})             # stopped early
+    tables, commands, _ = _scale_aware(tmp_path, logs)
+    kfuji = tables['kfuji']
+    assert kfuji['default'] == ['0.6000 (test)', '0.6100 (test)', '0.6200 (test)',
+                                '0.6100 (test, n=3)', '0.0200']
+    assert kfuji['scaleaware'] == ['0.6300 (test)', '0.6000 (test)', '0.9500 (selection, unfinished)',
+                                   '0.6150 (test, n=2)', '0.0300']
+    # The differences use only the seeds that finished in both variants
+    assert kfuji['scaleaware - default'] == ['+0.0300', '-0.0100', '-', '+0.0100 (test, n=2 seeds in both)', '-']
+    assert tables['heatpulse']['scaleaware - default'][:4] == [
+        '+0.0000', '+0.0000', '+0.0000', '+0.0000 (selection, n=3 seeds in both)']
+
+    # Each seed is trained twice per dataset: the released command, with and without the option
+    runs = [line.split() for line in commands.splitlines()]
+    assert len(runs) == 12
+    for name, released, block in (('heatpulse', HEATPULSE_RUN, runs[:6]), ('kfuji', KFUJI_RUN, runs[6:])):
+        for seed, plain, aware in zip((42, 43, 44), block[0::2], block[1::2]):
+            assert plain == released + ['--seed', str(seed), '--log-dir', f'logs/{name}_pde_default_seed{seed}']
+            assert aware == released + ['--scale-aware-pde', '--seed', str(seed),
+                                        '--log-dir', f'logs/{name}_pde_scaleaware_seed{seed}']
+
+
+def test_scale_aware_script_runs_one_dataset(tmp_path):
+    logs = {f'heatpulse_{v}_seed{s}': 'nothing\n' for v in ('default', 'scaleaware') for s in (42, 43, 44)}
+    logs['heatpulse_default_seed43'] = FINISHED.format('0.5000')
+    tables, commands, out = _scale_aware(tmp_path, logs, 'heatpulse')
+    assert list(tables) == ['heatpulse'] and len(commands.splitlines()) == 6
+    assert 'KFuji' not in commands
+    # One finished run has a mean and no spread; the other variant has neither, so no difference
+    assert tables['heatpulse']['default'] == ['? (no score)', '0.5000 (selection)', '? (no score)',
+                                              '0.5000 (selection, n=1)', '-']
+    assert tables['heatpulse']['scaleaware'][-2:] == ['none (no finished run)', '-']
+    assert 'scaleaware - default' not in tables['heatpulse'] and 'has no mean' in out
+
+    bad = subprocess.run(['bash', str(tmp_path / 'scripts' / 'run_scale_aware_pde.sh'), 'flir'],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding='utf-8')
+    assert bad.returncode == 2 and "unknown dataset 'flir'" in bad.stdout
+
+
+def test_scale_aware_script_does_not_compare_scores_of_two_kinds(tmp_path):
+    logs = {f'kfuji_default_seed{s}': FINISHED.format('0.7000') for s in (42, 43, 44)}
+    logs.update({f'kfuji_scaleaware_seed{s}': WITH_VAL.format('0.9000', '0.6000') for s in (42, 43, 44)})
+    tables, _, out = _scale_aware(tmp_path, logs, 'kfuji')
+    assert tables['kfuji']['default'][-2:] == ['0.7000 (selection, n=3)', '0.0000']
+    assert tables['kfuji']['scaleaware'][-2:] == ['0.6000 (test, n=3)', '0.0000']
+    assert 'scaleaware - default' not in tables['kfuji'] and 'different kinds of score' in out
 
 
 def _aggregate(root, monkeypatch, capsys, *texts):

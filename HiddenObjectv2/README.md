@@ -563,7 +563,7 @@ Environment variables:
 | Variable | Meaning |
 |----------|---------|
 | `PYTHON` | Interpreter (default: `python` of the active environment) |
-| `GPU_A`, `GPU_B` | GPU indices (default 0 and 1) for the phase scripts, `run_all_full_res.sh`, `run_bboxGT.sh`, `run_trueGT.sh`, `run_loto.sh` and `run_occ_cgattn.sh`. On a single-GPU machine set `GPU_B` equal to `GPU_A`; jobs that would run in parallel then run one after the other |
+| `GPU_A`, `GPU_B` | GPU indices (default 0 and 1) for the phase scripts, `run_all_full_res.sh`, `run_bboxGT.sh`, `run_trueGT.sh`, `run_loto.sh`, `run_occ_cgattn.sh` and `run_scale_aware_pde.sh`. On a single-GPU machine set `GPU_B` equal to `GPU_A`; jobs that would run in parallel then run one after the other |
 | `CUDA_VISIBLE_DEVICES` | GPU for `run_ablations.sh` and the `run_ijcv_*.sh` scripts (default 0 for the latter), which run one job at a time and ignore `GPU_A` and `GPU_B` |
 | `SKIP_PREFLIGHT=1` | Turn the missing-input error into a warning. A VMamba training run without its ImageNet weights still stops |
 | `PERSON_CKPT`, `VEHICLE_CKPT` | FLIR checkpoints for the `run_ijcv_eval_*.sh` scripts and phase 1 of `run_ijcv_all.sh` |
@@ -577,6 +577,7 @@ These scripts check for that file.
 |--------|--------------|-----------------|--------------------------|
 | `run_all_full_res.sh` | On `GPU_A`, 4 VMamba-Tiny runs on KFuji at 373×548 (v5, v6 temporal PCAF, constant α, constant k). On `GPU_B`, 10 stub runs at 120×160 (heat-pulse vs. passive, cross-species, FLIR Person and Vehicle, with and without contrastive loss). The two MoCo runs (`--use-moco`) use the synchronised momentum encoder, so they differ from runs of earlier versions; `--moco-legacy-init` brings back the earlier start of Stage 2. In all five runs with contrastive loss, the RGB image is now mirrored together with the second thermal view | `datasets/KFuji_HiddenFruits_Ellipse`, `HiddenFruits_HeatPulse`, `HiddenFruits_Passive`, `FLIR_ADAS_Person`, `FLIR_ADAS_Vehicle`; `logs/physics_pretrain_combined`, `logs/physics_pretrain_flir_combined` | Datasets: step 1 (FLIR at 120×160). Checkpoints: step 2 |
 | `run_ablations.sh [alpha\|k]` | Constant-α and constant-k ablations on KFuji at 128×192 | `datasets/KFuji_HiddenFruits_Ellipse`; `logs/physics_pretrain_flir_combined` | Step 1; step 2 |
+| `run_scale_aware_pde.sh [heatpulse\|kfuji]` | The heat-pulse run (stub) and the v5 KFuji run of `run_all_full_res.sh`, each with and without `--scale-aware-pde`, seeds 42, 43, 44 (12 runs). The summary gives the scores, the mean and the spread of each variant, and the difference for each seed. On KFuji the option acts in Stage 2 only, because the Stage 1 checkpoint is trained without it, and the thermal frames there do not follow the heat equation | `datasets/HiddenFruits_HeatPulse`; `datasets/KFuji_HiddenFruits_Ellipse`, `logs/physics_pretrain_combined` | Step 1; step 2 |
 | `run_bboxGT.sh` | The 4 KFuji runs of `run_all_full_res.sh` with box masks and batch size 2 | `datasets/KFuji_HiddenFruits_BBox`; `logs/physics_pretrain_combined`, `logs/physics_pretrain_flir_combined` | Step 1; step 2 |
 | `run_trueGT.sh` | The same 4 runs on the "true GT" variant | `datasets/KFuji_HiddenFruits`; the same two checkpoints | Dataset: not recorded (step 1). Checkpoints: step 2 |
 | `run_loto.sh` | Leave-One-Tree-Out cross-validation on KFuji: 3 folds with temporal PCAF, plus the trivial baselines on each fold. If the dataset has a `val.txt`, its samples are pooled into the folds and each fold trains with `--val-file none` | `datasets/KFuji_HiddenFruits`; `logs/physics_pretrain_flir_combined` | Dataset: not recorded (step 1). Checkpoint: step 2 |
@@ -619,10 +620,13 @@ original settings are not recorded.
 - The summaries of phases 0, 2 and 3 print the final test score of a run with a validation split and label
   it as such. For other runs they print the best score on the split that selected the checkpoint. The phase 3
   summary also gives the mean over the seeds that finished, or none if their scores are of both kinds.
-- When a background job of a phase script fails, the script names the job's log file and stops after the
-  other job of the pair has finished.
-- Console output of the phase scripts' background jobs and of the two groups in `run_all_full_res.sh` goes
-  to `logs/console/`.
+  `run_scale_aware_pde.sh` prints the same, and the difference between its two variants for each seed
+  that finished in both.
+- When a background job of a phase script or of `run_scale_aware_pde.sh` fails, the script names the
+  job's log file and stops after the other job of the pair has finished. Started again,
+  `run_scale_aware_pde.sh` trains all its runs from the start.
+- Console output of the background jobs of the phase scripts and of `run_scale_aware_pde.sh`, and of the
+  two groups in `run_all_full_res.sh`, goes to `logs/console/`.
 
 ---
 
