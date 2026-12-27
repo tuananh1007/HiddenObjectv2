@@ -180,6 +180,37 @@ class PDEResidualLoss(nn.Module):
         h1, h2 = h[:, :-1], h[:, 1:]
         return (h2 * slope[:, :-1] + h1 * slope[:, 1:]) / (h1 + h2)
 
+    def equation_terms(self, T_seq, T_amb, times=None, pixel_size=None):
+        """
+        The three finite-difference terms of the heat equation at the interior frames:
+
+            dT_dt ≈ alpha · lap − k · excess
+
+        forward() takes its residual from these terms, so parameters fitted to them solve
+        the same equation as the loss.
+
+        Args:
+            T_seq:      [B, T, H, W], T >= 3
+            T_amb:      [B, 1, 1, 1] ambient temperature
+            times:      [B, T] as prepare_times() returns them, or None for self.dt
+            pixel_size: [B, 2] size of a pixel in y and x (see forward()), or None for 1
+        Returns:
+            dT_dt, lap, excess: [B, T-2, H, W] each, with excess = T − T_amb
+        """
+        B, T, H, W = T_seq.shape
+        dT_dt     = self._temporal_deriv(T_seq, times)  # [B, T-2, H, W]
+        T_intr    = T_seq[:, 1:-1]                # [B, T-2, H, W]  interior frames
+
+        # Laplacian for each interior frame: reshape for batch conv
+        T_flat    = T_intr.reshape(B * (T - 2), 1, H, W)
+        lap_flat  = self._laplacian(               # [B*(T-2), 1, H, W]
+            T_flat, None if pixel_size is None else pixel_size.repeat_interleave(T - 2, dim=0))
+        lap       = lap_flat.reshape(B, T - 2, H, W)
+
+        # T_amb broadcast: [B,1,1,1] → [B, T-2, H, W]
+        T_amb_exp = T_amb.expand(B, 1, 1, 1).expand(B, T - 2, H, W)
+        return dT_dt, lap, T_intr - T_amb_exp
+
     def _smoothness(self, param: torch.Tensor) -> torch.Tensor:
         """
         Spatial smoothness loss via gradient magnitude. Edge pixels are
@@ -278,24 +309,14 @@ class PDEResidualLoss(nn.Module):
         # ------------------------------------------------------------------
         # PDE residual loss
         # ------------------------------------------------------------------
-        dT_dt     = self._temporal_deriv(T_seq, times)  # [B, T-2, H, W]
-        T_intr    = T_seq[:, 1:-1]                # [B, T-2, H, W]  interior frames
-
-        # Laplacian for each interior frame: reshape for batch conv
-        T_flat    = T_intr.reshape(B * (T - 2), 1, H, W)
-        lap_flat  = self._laplacian(               # [B*(T-2), 1, H, W]
-            T_flat, None if pixel_size is None else pixel_size.repeat_interleave(T - 2, dim=0))
-        lap       = lap_flat.reshape(B, T - 2, H, W)
+        dT_dt, lap, excess = self.equation_terms(T_seq, T_amb, times, pixel_size)
 
         # Broadcast alpha and k across interior frames
         alpha_exp = alpha.squeeze(1).unsqueeze(1).expand_as(dT_dt)  # [B, T-2, H, W]
         k_exp     = k.squeeze(1).unsqueeze(1).expand_as(dT_dt)      # [B, T-2, H, W]
 
-        # T_amb broadcast: [B,1,1,1] → [B, T-2, H, W]
-        T_amb_exp = T_amb.expand(B, 1, 1, 1).expand(B, T - 2, H, W)
-
         # Residual: ∂T/∂t − alpha·∇²T + k·(T − T_amb) = 0
-        residual  = dT_dt - alpha_exp * lap + k_exp * (T_intr - T_amb_exp)
+        residual  = dT_dt - alpha_exp * lap + k_exp * excess
         pde_loss  = (residual ** 2).mean()
 
         # ------------------------------------------------------------------

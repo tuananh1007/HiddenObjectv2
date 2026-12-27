@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Does --scale-aware-pde change the accuracy?
+# Does --scale-aware-pde change the accuracy, and does it make alpha consistent across scales?
 # Trains two configurations of scripts/run_all_full_res.sh, each in two variants:
 #   default:     the physics loss takes a pixel size of 1 at every scale (the released runs)
 #   scaleaware:  the same command with --scale-aware-pde
@@ -28,6 +28,43 @@
 # one, the test split selects the checkpoint and the scores are biased upwards, for both
 # variants alike.
 #
+# After the heat-pulse runs, tools/eval_physics_maps.py compares the alpha map of every
+# finished run (ckpt/best.pth) with the simulated one, on the test images resized by 0.75, 1
+# and 1.25. Its output goes to logs/<run>/physics_maps.txt and .json. This needs the Truth/
+# folder that tools/generate_synthetic_data.py writes. Datasets of its earlier versions and
+# folders made by tools/rescale_thermal_contrast.py have none; the comparison is then skipped
+# with a message. KFuji has no true maps.
+# One run is compared after the other. The first comparison also computes the loss optimum (see
+# below) on one CPU thread: about 10 seconds per test image of 120x160 and 1 minute per image
+# of 240x320 on an idle CPU. The optimum does not depend on the model, so the other runs take it
+# from the physics_maps.json of the first one that succeeded (--references-from).
+# With both datasets, the KFuji runs start after this comparison, so that a failing KFuji run
+# cannot cost its output files (the script then stops before the summary). To keep the GPUs busy
+# meanwhile, start "kfuji" in a second call once the heat-pulse training is done.
+#
+# The summary then has one row per variant and seed with the median of predicted / true alpha
+# on the object side of the object borders, at the three scales and in both units:
+#   source px    alpha per pixel of the stored image, the unit scaleaware is trained in
+#   rescaled px  alpha per pixel of the resized image, the unit default is trained in
+# and two rows without a network, the same for all runs:
+#   loss optimum  the positive maps that minimise the physics loss of each image. Its smoothness
+#                 term also acts across the borders, so this is neither 1 nor constant across
+#                 scales.
+#   fit           one alpha for all objects of an image and one for its background, from the
+#                 heat equation alone, without smoothing
+# Three questions, three comparisons:
+#   ratio against 1             are the maps physically right?
+#   ratio against loss optimum  has the encoder learned what its physics loss asks for? A target,
+#                               not a bound: the optimum is computed per whole image, while one
+#                               network is trained on crops at mixed scales and, in Stage 2, for
+#                               the segmentation too.
+#   fit                         what do the frames determine at all?
+# A model that had learned its physics loss would follow the loss optimum of the unit it was
+# trained in, scale by scale. The short runs tried do not. Compare the trend across scales only
+# for a model that is close to the optimum at all three. A network that ignores the scale looks
+# constant in source px, so compare the two variants with each other, over the seeds. The
+# background is in physics_maps.txt.
+#
 # Usage (from the code root, HiddenObjectv2/):
 #   bash scripts/run_scale_aware_pde.sh              # both datasets
 #   bash scripts/run_scale_aware_pde.sh heatpulse    # heat-pulse only
@@ -44,6 +81,7 @@ case "$DATASET" in
 esac
 
 TRAIN=tools/train_synthetic.py
+MAPS=tools/eval_physics_maps.py
 SEEDS=(42 43 44)
 
 HEATPULSE_DATA=datasets/HiddenFruits_HeatPulse
@@ -180,12 +218,91 @@ summary() {
     echo "  scaleaware - default |$row $mean (${kind_of[default]}, n=${#diffs[@]} seeds in both) | -"
 }
 
+# physics_maps NAME DATA: compares the maps of the finished runs of NAME with DATA/Truth. The
+# first comparison that succeeds computes the loss optimum, the later ones read it from there. A
+# failure is reported and does not stop the script, which then exits with status 1. Without
+# DATA/Truth it does nothing, and maps_summary says so.
+MAPS_FAILED=0
+physics_maps() {
+    local name="$1" data="$2" variant seed run computed=""
+    [ -d "$data/Truth" ] || return 0
+    echo ""
+    echo "=== $name, alpha and k maps against the truth ==="
+    for variant in default scaleaware; do
+        for seed in "${SEEDS[@]}"; do
+            run="logs/${name}_pde_${variant}_seed${seed}"
+            if ! grep -q "Training complete" "$run/train.log" 2>/dev/null; then
+                echo "  $variant, seed $seed: not finished, left out"
+                continue
+            fi
+            echo "  $variant, seed $seed: output in $run/physics_maps.txt"
+            if ! CUDA_VISIBLE_DEVICES="$GPU_A" "$PY" $MAPS \
+                    --ckpt "$run/ckpt/best.pth" --data-dir "$data" \
+                    --scales 0.75 1 1.25 ${computed:+--references-from "$computed"} \
+                    --out-json "$run/physics_maps.json" > "$run/physics_maps.txt" 2>&1; then
+                echo "ERROR: $MAPS failed, see $run/physics_maps.txt" >&2
+                MAPS_FAILED=1
+            else
+                computed="${computed:-$run/physics_maps.json}"
+            fi
+        done
+    done
+}
+
+# maps_columns FILE WHAT: "source px | rescaled px" of WHAT (model, optimum or fit) for the
+# objects, at the scales of the ALPHA lines in FILE; nothing if there are none. The fields of
+# a line of tools/eval_physics_maps.py:
+#   ALPHA scale S: objects model A source px B rescaled px, loss optimum C source px D rescaled px, fit E; ...
+#   1     2     3  4       5     6 7      8  9 10       11  12   13      14 15    16 17 18     19  20  21
+maps_columns() {
+    LC_ALL=C awk -v what="$2" '
+        BEGIN { i = what == "model" ? 6 : what == "optimum" ? 14 : 21; j = what == "fit" ? i : i + 3 }
+        /^ALPHA / { gsub(/;/, ""); a = a " " $i; b = b " " $j }
+        END { if (a != "") printf "%s | %s", substr(a, 2), substr(b, 2) }' "$1" 2>/dev/null || true
+}
+
+# maps_summary NAME DATA: the ALPHA lines of physics_maps, one row per run and the references
+MAPS_SHOWN=0
+maps_summary() {
+    local name="$1" data="$2" variant seed file row unit first=""
+    echo ""
+    echo "$name, alpha near object borders (object side), median of value / true:"
+    if [ ! -d "$data/Truth" ]; then
+        echo "  Skipped: $data has no Truth/ folder, so there are no true maps to compare with."
+        echo "  Only tools/generate_synthetic_data.py writes one; earlier versions of it did not."
+        return 0
+    fi
+    echo "  Run            | source px at x0.75, x1, x1.25 | rescaled px at x0.75, x1, x1.25 | trained in"
+    for variant in default scaleaware; do
+        for seed in "${SEEDS[@]}"; do
+            file="logs/${name}_pde_${variant}_seed${seed}/physics_maps.txt"
+            row=$(maps_columns "$file" model)
+            if [ -z "$row" ]; then
+                echo "  $variant s$seed | none (no finished run, or the comparison failed)"
+                continue
+            fi
+            unit=$(sed -n '/^ALPHA /{s/.*trained in: //p;q;}' "$file")
+            echo "  $variant s$seed | $row | $unit"
+            first="${first:-$file}"
+        done
+    done
+    if [ -n "$first" ]; then
+        echo "  loss optimum | $(maps_columns "$first" optimum) | -"
+        echo "  fit | $(maps_columns "$first" fit) | -"
+        MAPS_SHOWN=1
+    fi
+}
+
 echo "========================================================"
 echo "Scale-aware physics loss: $DATASET"
 echo "$(date)"
 echo "========================================================"
 
-case "$DATASET" in heatpulse|all) train_pairs heatpulse "$HEATPULSE_ARGS" ;; esac
+case "$DATASET" in
+    heatpulse|all)
+        train_pairs heatpulse "$HEATPULSE_ARGS"
+        physics_maps heatpulse "$HEATPULSE_DATA" ;;
+esac
 case "$DATASET" in kfuji|all)     train_pairs kfuji "$KFUJI_ARGS" ;; esac
 
 echo ""
@@ -198,9 +315,35 @@ echo "  selection: best score on the split that selected the checkpoint"
 echo "  mean:      over the seeds that finished; none if their scores are of both kinds"
 echo "  spread:    highest minus lowest score of those seeds"
 echo "  The last row is scaleaware minus default for each seed, and the mean of these."
-case "$DATASET" in heatpulse|all) summary heatpulse ;; esac
+case "$DATASET" in
+    heatpulse|all)
+        summary heatpulse
+        maps_summary heatpulse "$HEATPULSE_DATA" ;;
+esac
 case "$DATASET" in kfuji|all)     summary kfuji ;; esac
 echo ""
 echo "  Three seeds give an indication, not a proof. Read a mean difference that is smaller"
 echo "  than the larger of the two spreads as no measured effect."
+if [ "$MAPS_SHOWN" -eq 1 ]; then
+    echo ""
+    echo "  How to read the alpha table (source px: per pixel of the stored image; rescaled px: per"
+    echo "  pixel of the resized one; trained in: the unit of the run's physics loss):"
+    echo "    against 1             are the maps physically right?"
+    echo "    against loss optimum  has the encoder learned what its physics loss asks for? This row is"
+    echo "                          the best positive map for that loss, which also smooths across the"
+    echo "                          borders. A target, not a bound: it is computed per whole image,"
+    echo "                          while one network is trained on crops at mixed scales and, in"
+    echo "                          Stage 2, for the segmentation too."
+    echo "    fit                   what the frames determine at all, from the heat equation alone"
+    echo "  A model that had learned its physics loss would follow the loss optimum in the unit it was"
+    echo "  trained in, scale by scale; the short runs tried do not. Compare the trend only for a run"
+    echo "  that is close to it at all three scales. A network that ignores the scale is constant in"
+    echo "  source px, so the option shows an effect only if the two variants differ by more than"
+    echo "  their seeds do."
+    echo "  Background, k and more: logs/<run>/physics_maps.txt"
+fi
 echo "========================================================"
+if [ "$MAPS_FAILED" -ne 0 ]; then
+    echo "ERROR: the comparison with the true maps failed for at least one run, see above." >&2
+    exit 1
+fi

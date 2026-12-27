@@ -14,7 +14,8 @@ import torch
 from PIL import Image
 
 from conftest import ROOT, run_tool
-from tools import aggregate_ijcv_results, eval_tta, export_edge, train_synthetic
+from tools import (aggregate_ijcv_results, eval_physics_maps, eval_tta, export_edge,
+                   train_synthetic)
 
 SIZE = ['--img-h', '64', '--img-w', '80']
 
@@ -344,6 +345,11 @@ import os, sys
 args = sys.argv[1:]
 with open('commands.txt', 'a') as f:
     f.write(' '.join(args) + chr(10))
+if args[0] == 'tools/eval_physics_maps.py':
+    run = args[args.index('--ckpt') + 1].split('/')[1]
+    text = open('logtext/' + run + '.maps').read()
+    print(text)
+    sys.exit(0 if 'ALPHA' in text else 1)
 folder = args[args.index('--log-dir') + 1]
 os.makedirs(folder)
 text = open('logtext/' + os.path.basename(folder)).read()
@@ -351,10 +357,11 @@ open(folder + '/train.log', 'w').write(text)
 '''
 
 
-def _run_script(root, script, logs, *args):
+def _run_script(root, script, logs, *args, expect=0):
     """Runs a script in a copy of scripts/ with a stand-in for python, which writes logs[name]
-    as the train.log of the run whose log folder is called name; returns all the script
-    printed and the commands it ran."""
+    as the train.log of the run whose log folder is called name, and prints logs[name.maps] as
+    the output of tools/eval_physics_maps.py; returns all the script printed and the commands
+    it ran."""
     shutil.copytree(os.path.join(ROOT, 'scripts'), root / 'scripts')
     (root / 'logtext').mkdir()
     for name, text in logs.items():
@@ -365,7 +372,7 @@ def _run_script(root, script, logs, *args):
     env = dict(os.environ, PYTHON=str(python), GPU_A='0', GPU_B='0', SKIP_PREFLIGHT='1')
     out = subprocess.run(['bash', str(root / 'scripts' / script), *args], env=env,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding='utf-8', timeout=60)
-    assert out.returncode == 0, out.stdout
+    assert out.returncode == expect, out.stdout
     return out.stdout, (root / 'commands.txt').read_text()
 
 
@@ -400,11 +407,12 @@ def test_phase3_summary_does_not_mix_kinds(tmp_path):
     assert rows['flirpretrain'][-1] == 'none (no finished run)'
 
 
-def _scale_aware(root, logs, *args):
+def _scale_aware(root, logs, *args, expect=0):
     """The rows of the tables of scripts/run_scale_aware_pde.sh by dataset, the commands it
     ran and all it printed. logs: '<dataset>_<variant>_seed<seed>' -> text of the train.log."""
     text, commands = _run_script(root, 'run_scale_aware_pde.sh', {
-        '{0}_pde_{1}'.format(*name.split('_', 1)): log for name, log in logs.items()}, *args)
+        '{0}_pde_{1}'.format(*name.split('_', 1)): log for name, log in logs.items()}, *args,
+        expect=expect)
     tables, dataset = {}, None
     for line in text.split('Summary:')[1].splitlines():
         if line.endswith(', mIoU:'):
@@ -470,6 +478,95 @@ def test_scale_aware_script_runs_one_dataset(tmp_path):
     bad = subprocess.run(['bash', str(tmp_path / 'scripts' / 'run_scale_aware_pde.sh'), 'flir'],
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding='utf-8')
     assert bad.returncode == 2 and "unknown dataset 'flir'" in bad.stdout
+
+
+def _maps(source, rescaled, unit):
+    """What tools/eval_physics_maps.py prints for a model with these ratios at three scales."""
+    def scores(**ratio):
+        # The background gets other numbers, which must not show up in the summary
+        return {f'alpha_{u}_px': {'border': {'objects': {'median_ratio': x},
+                                             'background': {'median_ratio': 77.}}}
+                for u, x in ratio.items()}
+    return 'a table\n' + ''.join(eval_physics_maps.alpha_line(
+        {'scale': scale, 'model': scores(source=a, rescaled=b), 'fit': scores(source=fit),
+         'optimum_source_px': scores(source=best), 'optimum_rescaled_px': scores(rescaled=best / 10)},
+        unit) + '\n' for scale, a, b, fit, best in zip(
+            (0.75, 1, 1.25), source, rescaled, (1.5, 1.1, 0.9), (40., 20., 30.)))
+
+
+def test_scale_aware_script_compares_the_maps_with_the_truth(tmp_path):
+    (tmp_path / 'datasets' / 'HiddenFruits_HeatPulse' / 'Truth').mkdir(parents=True)
+    logs = {f'heatpulse_{v}_seed{s}': FINISHED.format('0.9900')
+            for v in ('default', 'scaleaware') for s in (42, 43, 44)}
+    logs['heatpulse_default_seed44'] = BEST.format('0.9000')                # stopped early
+    for s in (42, 43):
+        logs[f'heatpulse_default_seed{s}.maps'] = _maps((1, 2, 3), (2, 2, 2), 'rescaled px')
+    for s in (42, 43, 44):
+        logs[f'heatpulse_scaleaware_seed{s}.maps'] = _maps((4, 4, 4), (7, 4, 3), 'source px')
+    tables, commands, out = _scale_aware(tmp_path, logs, 'heatpulse')
+    rows = tables['heatpulse']
+    assert rows['default s42'] == rows['default s43'] == ['1 2 3', '2 2 2', 'rescaled px']
+    assert rows['default s44'][0].startswith('none')
+    assert rows['scaleaware s44'] == ['4 4 4', '7 4 3', 'source px']
+    assert rows['loss optimum'] == ['40 20 30', '4 2 3', '-']
+    assert rows['fit'] == ['1.5 1.1 0.9', '1.5 1.1 0.9', '-'] and 'Skipped' not in out
+    assert out.count('How to read the alpha table') == 1 and '77' not in out.split('Summary:')[1]
+    assert rows['scaleaware - default'][0] == '+0.0000'                     # the scores stay
+
+    maps = [line.split() for line in commands.splitlines() if 'eval_physics_maps' in line]
+    runs = [f'logs/heatpulse_pde_{v}_seed{s}' for v, s in (
+        ('default', 42), ('default', 43), ('scaleaware', 42), ('scaleaware', 43), ('scaleaware', 44))]
+    # The first run computes the loss optimum, the others read it from there
+    assert maps == [['tools/eval_physics_maps.py', '--ckpt', f'{run}/ckpt/best.pth', '--data-dir',
+                     'datasets/HiddenFruits_HeatPulse', '--scales', '0.75', '1', '1.25',
+                     *(['--references-from', f'{runs[0]}/physics_maps.json'] if run != runs[0] else []),
+                     '--out-json', f'{run}/physics_maps.json'] for run in runs]
+    assert (tmp_path / runs[0] / 'physics_maps.txt').read_text().startswith('a table\nALPHA scale 0.75')
+
+
+def test_scale_aware_script_reports_a_failed_map_comparison(tmp_path):
+    (tmp_path / 'datasets' / 'HiddenFruits_HeatPulse' / 'Truth').mkdir(parents=True)
+    logs = {f'heatpulse_{v}_seed{s}': FINISHED.format('0.9900')
+            for v in ('default', 'scaleaware') for s in (42, 43, 44)}
+    logs.update({f'{run}.maps': _maps((1, 1, 1), (1, 1, 1), 'source px') for run in list(logs)})
+    logs['heatpulse_default_seed43.maps'] = 'an error\n'
+    tables, commands, out = _scale_aware(tmp_path, logs, 'heatpulse', expect=1)
+    assert 'failed, see logs/heatpulse_pde_default_seed43/physics_maps.txt' in out
+    assert commands.count('eval_physics_maps') == 6                         # the others still ran
+    assert tables['heatpulse']['default s43'][0].startswith('none')
+    assert tables['heatpulse']['default s44'][0] == '1 1 1'
+
+
+def test_scale_aware_script_computes_the_references_until_a_comparison_succeeds(tmp_path):
+    (tmp_path / 'datasets' / 'HiddenFruits_HeatPulse' / 'Truth').mkdir(parents=True)
+    logs = {f'heatpulse_{v}_seed{s}': FINISHED.format('0.9900')
+            for v in ('default', 'scaleaware') for s in (42, 43, 44)}
+    logs.update({f'{run}.maps': _maps((1, 1, 1), (1, 1, 1), 'source px') for run in list(logs)})
+    for run in ('default_seed42', 'scaleaware_seed42'):
+        logs[f'heatpulse_{run}.maps'] = 'an error\n'
+    _, commands, _ = _scale_aware(tmp_path, logs, 'heatpulse', expect=1)
+    maps = [line.split() for line in commands.splitlines() if 'eval_physics_maps' in line]
+    taken = [m[m.index('--references-from') + 1] if '--references-from' in m else None for m in maps]
+    assert taken == [None, None] + ['logs/heatpulse_pde_default_seed43/physics_maps.json'] * 4
+
+
+def test_scale_aware_script_skips_the_maps_without_truth(tmp_path):
+    logs = {f'heatpulse_{v}_seed{s}': FINISHED.format('0.9900')
+            for v in ('default', 'scaleaware') for s in (42, 43, 44)}
+    tables, commands, out = _scale_aware(tmp_path, logs, 'heatpulse')
+    assert 'eval_physics_maps' not in commands
+    assert 'Skipped: datasets/HiddenFruits_HeatPulse has no Truth/ folder' in out.split('Summary:')[1]
+    assert out.count('Truth/') == 1 and 'How to read the alpha table' not in out
+    assert not any(row.startswith(('default s', 'loss', 'fit')) for row in tables['heatpulse'])
+
+
+def test_scale_aware_script_explains_only_rows_that_are_there(tmp_path):
+    (tmp_path / 'datasets' / 'HiddenFruits_HeatPulse' / 'Truth').mkdir(parents=True)
+    logs = {f'heatpulse_{v}_seed{s}': FINISHED.format('0.9900')
+            for v in ('default', 'scaleaware') for s in (42, 43, 44)}
+    logs.update({f'{run}.maps': 'an error\n' for run in list(logs)})
+    tables, _, out = _scale_aware(tmp_path, logs, 'heatpulse', expect=1)
+    assert 'How to read the alpha table' not in out and 'fit' not in tables['heatpulse']
 
 
 def test_scale_aware_script_does_not_compare_scores_of_two_kinds(tmp_path):

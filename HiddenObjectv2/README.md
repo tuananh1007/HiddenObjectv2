@@ -171,6 +171,7 @@ The folder format, including `Times/`, `Truth/` and `val.txt`, is described unde
 | `scripts/run_sanity_suite.sh DATA_DIR [CKPT]` | One summary: how far a single threshold gets on the dataset and, with a checkpoint, whether the model beats it and uses time. Limits and their meaning are in its header | `OUT_DIR`, `EASY`, `MARGIN`, `TIME_MARGIN` (environment) |
 | `tools/eval_time_controls.py` | Object IoU with the frames reversed, shuffled, replaced by the first, last or mean frame, or with the time mean removed, and how many predicted pixels change | `--ckpt`, `--data-dir`, `--test-file`, `--zero-gamma`, `--out-json` |
 | `tools/eval_trivial_baseline.py --extended` | Best single threshold on nine label-free signals, chosen on the training labels and on the test labels | `--train-file`, `--blur-sigma`, `--select-by`, `--out-json` |
+| `tools/eval_physics_maps.py` | How close the predicted α and k maps are to the simulated ones, beside two references without a network: the positive maps that minimise the physics loss, and a fit of its equation alone. The first takes most of the time; `--references-from` reads it from the `--out-json` file of an earlier call on the same data, `--no-loss-optimum` leaves it out. The command solves it on one CPU thread: it sets `OPENBLAS_NUM_THREADS` and `MKL_NUM_THREADS` to 1 unless they are set. Only for datasets of the synthetic generator with a `Truth/` folder. α is informative only near object borders; [how to read the output](../README.md#fitted-α-and-k-against-the-simulated-values) | `--ckpt`, `--data-dir`, `--split`, `--scales`, `--band`, `--max-samples`, `--references-from`, `--no-loss-optimum`, `--out-json` |
 | `tools/inspect_checkpoint.py CKPT [CKPT ...]` | Stored settings and scores, encoder type, temporal PCAF weights and gate scalar γ, without building a model | |
 
 ```bash
@@ -235,6 +236,7 @@ The tools refuse two kinds of file:
 
 - **Stage 1 checkpoints** (`s1_epoch_*.pth`): only the physics encoder is trained. Use `best.pth` or an
   `s2_epoch_*.pth`. `tools/viz_physics_maps.py --allow-stage1` accepts one and shows the α and k maps only.
+  `tools/eval_physics_maps.py` uses only the physics encoder and accepts them too.
 - **Checkpoints of `train.py`**: their model has other layer sizes. Use `eval.py`.
 
 `evaluate_privacy.py` and `train_privacy.py --resume` load checkpoints in the same strict way.
@@ -257,7 +259,7 @@ slightly for checkpoints whose gate scalar γ is not zero.
 
 | Script | Output |
 |--------|--------|
-| `tools/viz_physics_maps.py` | Estimated α(x,y) and k(x,y) overlays |
+| `tools/viz_physics_maps.py` | Estimated α(x,y) and k(x,y) overlays. `tools/eval_physics_maps.py` compares the maps with the simulated ones in numbers |
 | `tools/viz_failure_cases.py` | Successful and failed detections, sorted by IoU |
 | `tools/generate_hiddenfruit_viz.py` | RGB, thermal T=0, thermal T=N-1, GT and prediction figure |
 | `tools/generate_qualitative_figures.py` | Multi-row qualitative comparison grid. Pixels labelled 255 are gray |
@@ -577,7 +579,7 @@ These scripts check for that file.
 |--------|--------------|-----------------|--------------------------|
 | `run_all_full_res.sh` | On `GPU_A`, 4 VMamba-Tiny runs on KFuji at 373×548 (v5, v6 temporal PCAF, constant α, constant k). On `GPU_B`, 10 stub runs at 120×160 (heat-pulse vs. passive, cross-species, FLIR Person and Vehicle, with and without contrastive loss). The two MoCo runs (`--use-moco`) use the synchronised momentum encoder, so they differ from runs of earlier versions; `--moco-legacy-init` brings back the earlier start of Stage 2. In all five runs with contrastive loss, the RGB image is now mirrored together with the second thermal view | `datasets/KFuji_HiddenFruits_Ellipse`, `HiddenFruits_HeatPulse`, `HiddenFruits_Passive`, `FLIR_ADAS_Person`, `FLIR_ADAS_Vehicle`; `logs/physics_pretrain_combined`, `logs/physics_pretrain_flir_combined` | Datasets: step 1 (FLIR at 120×160). Checkpoints: step 2 |
 | `run_ablations.sh [alpha\|k]` | Constant-α and constant-k ablations on KFuji at 128×192 | `datasets/KFuji_HiddenFruits_Ellipse`; `logs/physics_pretrain_flir_combined` | Step 1; step 2 |
-| `run_scale_aware_pde.sh [heatpulse\|kfuji]` | The heat-pulse run (stub) and the v5 KFuji run of `run_all_full_res.sh`, each with and without `--scale-aware-pde`, seeds 42, 43, 44 (12 runs). The summary gives the scores, the mean and the spread of each variant, and the difference for each seed. On KFuji the option acts in Stage 2 only, because the Stage 1 checkpoint is trained without it, and the thermal frames there do not follow the heat equation | `datasets/HiddenFruits_HeatPulse`; `datasets/KFuji_HiddenFruits_Ellipse`, `logs/physics_pretrain_combined` | Step 1; step 2 |
+| `run_scale_aware_pde.sh [heatpulse\|kfuji]` | The heat-pulse run (stub) and the v5 KFuji run of `run_all_full_res.sh`, each with and without `--scale-aware-pde`, seeds 42, 43, 44 (12 runs). The summary gives the scores, the mean and the spread of each variant, and the difference for each seed. For the finished heat-pulse runs it also runs `tools/eval_physics_maps.py` at the scales 0.75, 1 and 1.25, writes `physics_maps.txt` and `physics_maps.json` into the run folder, and prints α against the truth near object borders, one row per run and two rows for the references without a network. The first comparison that succeeds computes the loss optimum, the others read it from its `physics_maps.json`; without `Truth/` in the dataset this part is skipped with a message. On KFuji the option acts in Stage 2 only, because the Stage 1 checkpoint is trained without it, and the thermal frames there do not follow the heat equation | `datasets/HiddenFruits_HeatPulse`; `datasets/KFuji_HiddenFruits_Ellipse`, `logs/physics_pretrain_combined` | Step 1; step 2 |
 | `run_bboxGT.sh` | The 4 KFuji runs of `run_all_full_res.sh` with box masks and batch size 2 | `datasets/KFuji_HiddenFruits_BBox`; `logs/physics_pretrain_combined`, `logs/physics_pretrain_flir_combined` | Step 1; step 2 |
 | `run_trueGT.sh` | The same 4 runs on the "true GT" variant | `datasets/KFuji_HiddenFruits`; the same two checkpoints | Dataset: not recorded (step 1). Checkpoints: step 2 |
 | `run_loto.sh` | Leave-One-Tree-Out cross-validation on KFuji: 3 folds with temporal PCAF, plus the trivial baselines on each fold. If the dataset has a `val.txt`, its samples are pooled into the folds and each fold trains with `--val-file none` | `datasets/KFuji_HiddenFruits`; `logs/physics_pretrain_flir_combined` | Dataset: not recorded (step 1). Checkpoint: step 2 |
@@ -621,7 +623,8 @@ original settings are not recorded.
   it as such. For other runs they print the best score on the split that selected the checkpoint. The phase 3
   summary also gives the mean over the seeds that finished, or none if their scores are of both kinds.
   `run_scale_aware_pde.sh` prints the same, and the difference between its two variants for each seed
-  that finished in both.
+  that finished in both. If its comparison with the true α maps fails for a run, it names the output file,
+  goes on, and exits with code 1 at the end.
 - When a background job of a phase script or of `run_scale_aware_pde.sh` fails, the script names the
   job's log file and stops after the other job of the pair has finished. Started again,
   `run_scale_aware_pde.sh` trains all its runs from the start.
