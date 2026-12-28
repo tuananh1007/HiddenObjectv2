@@ -22,7 +22,10 @@
 #    3. KFuji present at datasets/KFuji_HiddenFruits_Ellipse/
 #
 #  Usage (from the code root, HiddenObjectv2/, with the hiddenobjectv2 environment active):
-#    bash tools/pretrain_physics_flir_combined.sh [--epochs N] [--batch-size B]
+#    bash tools/pretrain_physics_flir_combined.sh [--epochs N] [--batch-size B] [--lr LR]
+#                                                 [--legacy-head-init]
+#  --legacy-head-init is passed on to the pretraining: the alpha and k output layers of
+#  the physics encoder then start with the scale of earlier versions.
 #  PYTHON sets the interpreter (default: `python` of the active environment).
 #
 #  The checkpoint is saved to:
@@ -45,6 +48,7 @@ LR=6e-4
 CROP_H=256
 CROP_W=256
 DO_STAGE2=0
+HEAD_INIT=()
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -52,6 +56,7 @@ while [[ $# -gt 0 ]]; do
         --batch-size) BATCH="$2";      shift 2 ;;
         --lr)         LR="$2";         shift 2 ;;
         --stage2)     DO_STAGE2=1;     shift ;;
+        --legacy-head-init) HEAD_INIT=(--legacy-head-init); shift ;;
         *) echo "Unknown arg: $1"; exit 1 ;;
     esac
 done
@@ -152,7 +157,8 @@ echo "        (lowest at alpha = k = 0); --allow-static-images accepts that know
     --crop-h          "$CROP_H" \
     --crop-w          "$CROP_W" \
     --num-workers     4 \
-    --out-ckpt        "$OUT_CKPT"
+    --out-ckpt        "$OUT_CKPT" \
+    ${HEAD_INIT[@]+"${HEAD_INIT[@]}"}
 
 echo ""
 echo "  Checkpoint saved: $OUT_CKPT"

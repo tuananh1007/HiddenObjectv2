@@ -30,8 +30,9 @@ How to read a ratio (predicted / true). Three questions, three comparisons:
   against "loss optimum"  Has the encoder learned what its physics loss asks for?
   "fit"                   What do the frames determine at all?
 A model that had learned its physics loss would follow the loss optimum of the unit it was
-trained in, scale by scale; the short runs tried do not. Compare the trend across scales only
-for a model that is close to the optimum at all of them. A ratio that is constant in source px
+trained in, scale by scale; the short runs tried, all with --legacy-head-init, do not. Compare
+the trend across scales only for a model that is close to the optimum at all of them. A ratio
+that is constant in source px
 is not by itself the work of --scale-aware-pde: a network that hardly reacts to the scale of
 its input gives that too. Compare models trained with and without the option, over several
 seeds.
@@ -760,7 +761,8 @@ How to read it:
 
 Alpha near borders at each scale, median of value / true (source px: alpha per stored pixel;
 rescaled px: per pixel of the resized image). A model that had learned its physics loss would
-follow the loss optimum in the unit it was trained in, scale by scale; the short runs tried do not.
+follow the loss optimum in the unit it was trained in, scale by scale; the short runs tried,
+all with the earlier initial scale of the output layers (--legacy-head-init), do not.
 Compare the trend only for a model that is close to it at all scales, and compare runs with and
 without --scale-aware-pde over several seeds: a network that ignores the scale is constant in
 source px."""

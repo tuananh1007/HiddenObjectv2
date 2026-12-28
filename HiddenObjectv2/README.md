@@ -65,7 +65,7 @@ HiddenObjectv2/
 | Script | Purpose | Key Args |
 |--------|---------|----------|
 | `tools/train_synthetic.py` | Trainer used by the experiment scripts (stub or VMamba backbone) | `--backbone`, `--data-dir`, `--stage1-epochs`, `--stage2-epochs`, `--stage2-only CKPT`, `--num-frames`, `--img-h`, `--img-w`; more below |
-| `tools/pretrain_physics_unlabeled.py` | Self-supervised physics pre-training only | `--data-dir`, `--dataset-format`, `--extra-dirs`, `--epochs`, `--out-ckpt`, `--thermal-encoder`, `--thermal-dt`, `--split {train,test,all}`, `--allow-static-images`, `--skip-unreadable` |
+| `tools/pretrain_physics_unlabeled.py` | Self-supervised physics pre-training only | `--data-dir`, `--dataset-format`, `--extra-dirs`, `--epochs`, `--out-ckpt`, `--thermal-encoder`, `--thermal-dt`, `--split {train,test,all}`, `--allow-static-images`, `--skip-unreadable`, `--legacy-head-init` |
 | `tools/pretrain_physics_flir_combined.sh` | Physics pre-training on FLIR ADAS v2 + LLVIP + KFuji | `--epochs`, `--batch-size`, `--lr`, `--stage2` |
 | `tools/train_rgb_baseline.py` | RGB-only baseline (DeepLabV3+ / U-Net) | `--arch {unet,deeplabv3p}`, `--data-dir`, `--val-file`, `--img-h` and `--img-w` (size of the training crops; validation and test use whole images at their own size) |
 
@@ -75,7 +75,8 @@ accepts a Stage 1 physics checkpoint or a full model checkpoint. If a tensor of 
 missing or has another shape, it lists the tensors and stops; `--allow-partial-pretrain` trains anyway,
 with those tensors random. Checkpoints go to `<log-dir>/ckpt/` (`best.pth`, `s2_epoch_030.pth`, ...).
 
-Settings for time, controls and model selection (the defaults keep the released behaviour, except for `--use-moco` runs, see `--moco-legacy-init`, and other
+Settings for time, controls and model selection (the defaults keep the released behaviour, except for the initial scale of the α and k output
+layers, see `--legacy-head-init`, for `--use-moco` runs, see `--moco-legacy-init`, and for other
 `--w-contrast` runs, see [Numbers That Differ](../README.md#numbers-that-differ-from-earlier-versions)):
 
 | Flag | Default | Meaning |
@@ -88,7 +89,8 @@ Settings for time, controls and model selection (the defaults keep the released 
 | `--val-file FILE` | `<data-dir>/val.txt` if it exists | Split that selects `best.pth`; the test split is then scored once, after training. The run stops if the list is empty or shares samples with the training or test split. `none`: do not use `<data-dir>/val.txt`; the test split then selects |
 | `--count-follows-crop` | off | Multiply the object count of a training sample by the share of the object pixels (labels other than 0 and 255) that its random crop shows. Mirrored objects in the border of an image that is smaller than the crop count too, so the target can exceed the stored count. Without it, the target is the count of the whole image |
 | `--scale-aware-pde` | off | Give the physics loss the pixel size of the randomly rescaled training image, so that α is in pixels² per second of the stored image at every scale. Without it, the pixel size is 1. `--stage2-only` warns if the checkpoint and the run differ in this |
-| `--moco-legacy-init` | off | With `--use-moco`: leave the momentum encoder at its random initialisation when Stage 2 starts. By default it is copied from the physics encoder there, after Stage 1 or `--stage2-only`. Earlier versions did not do that; this flag reproduces their behaviour |
+| `--moco-legacy-init` | off | With `--use-moco`: leave the momentum encoder at its random initialisation when Stage 2 starts. By default it is copied from the physics encoder there, after Stage 1 or `--stage2-only`. Earlier versions did not do that; this flag together with `--legacy-head-init` reproduces their behaviour, because the momentum encoder then keeps randomly initialised α and k output layers |
+| `--legacy-head-init` | off | Initialise the 1×1 output layers of the α and k heads of the physics encoder as earlier versions did, 8 times larger than now. With that start k stayed at its lower limit inside objects in most runs measured, see [PhysicsEncoder](#physicsencoder). Every other initial weight is the same with and without the flag. No effect on weights that `--stage2-only` loads; with `--use-moco --moco-legacy-init` the momentum encoder keeps its random output layers unless the checkpoint holds a momentum encoder, so the flag matters there too. The checkpoint records the flag as `legacy_head_init`; a file of `tools/train_synthetic.py` without this entry had the earlier start. After `--stage2-only` the entry says nothing about the loaded encoder: look at the Stage 1 checkpoint. `tools/pretrain_physics_unlabeled.py` stores the flag under `args`, `train_privacy.py` stores it without `--resume`, and `train.py` only logs it |
 | `--random-backbone` | off | Start a VMamba backbone from random weights. Without it, ImageNet weights that are missing or do not fit are an error, also with `--stage2-only`, which loads no backbone weights from a physics checkpoint |
 | `--ablate-alpha`, `--ablate-k` | off | Hold the α or the k map constant. With both, Stage 1 has nothing to train and is skipped; adding `--stage1-only` is then an error |
 
@@ -105,8 +107,9 @@ the same way, accepts `--val-file none` too, and its logs are read alike.
 low-contrast scenes and FLIR frames are about 0.5 s apart and need `--thermal-dt 0.5`.
 
 **FLIR:** newly prepared folders have `Times/` with 0.5 s between frames, so the FLIR commands in this README
-and the experiment scripts use 0.5 s in the physics loss. The released runs used 0.1 s. To reproduce them,
-prepare FLIR with `--no-times`.
+and the experiment scripts use 0.5 s in the physics loss. The released runs used 0.1 s. To use 0.1 s again,
+prepare FLIR with `--no-times`; other changes are listed under
+[Numbers That Differ](../README.md#numbers-that-differ-from-earlier-versions).
 
 Every checkpoint holds `model_state` and `model_config`, the settings needed to rebuild the model:
 
@@ -125,7 +128,7 @@ temporal PCAF are then read from the weights, and the other settings are passed 
 learning rate are changed in that file. It reads `Times/` too; samples without it are taken as
 `thermal_dt` (in the config) seconds per frame. It always builds the default `per_frame` encoder: its model
 builder has no option for the mode, and frame times reach its physics loss only. On the command line it accepts only `--ablate_alpha`,
-`--ablate_k`, `--random_backbone`, `-d/--devices`, `-c/--continue`, `-p/--port`, `--local-rank` and `-n/--dataset_name`
+`--ablate_k`, `--legacy_head_init` (the earlier initial scale of the α and k output layers, see [PhysicsEncoder](#physicsencoder)), `--random_backbone`, `-d/--devices`, `-c/--continue`, `-p/--port`, `--local-rank` and `-n/--dataset_name`
 (the dataset name is ignored). An epoch runs `num_train_imgs // batch_size + 1` iterations, or one pass
 over the training set if that is shorter. Checkpoints are written during Stage 2 only, and a run keeps
 only its best epoch (`epoch-<N>.pth`, with `epoch-last.pth` linked to it); `--continue <checkpoint>`
@@ -242,7 +245,8 @@ The tools refuse two kinds of file:
 `evaluate_privacy.py` and `train_privacy.py --resume` load checkpoints in the same strict way.
 `train_privacy.py --thermal-dt` sets the frame spacing for data without `Times/`. By default it is the
 value in the checkpoint, or 0.1; its default dataset, the low-contrast set, needs 0.5. Without `--resume`,
-`train_privacy.py --random-backbone` starts a VMamba backbone from random weights. At its end, the script prints
+`train_privacy.py --random-backbone` starts a VMamba backbone from random weights, and `--legacy-head-init` gives the
+α and k output layers of the physics encoder their earlier initial scale; neither can be combined with `--resume`. At its end, the script prints
 the `evaluate_privacy.py` command that scores `best.pth` on the person and the fruit test split.
 
 `train_privacy.py` selects `best.pth` by fruit mIoU on `<data-dir>/val.txt`, or on the list given with
@@ -577,7 +581,7 @@ These scripts check for that file.
 
 | Script | What it runs | Inputs it needs | What produces each input |
 |--------|--------------|-----------------|--------------------------|
-| `run_all_full_res.sh` | On `GPU_A`, 4 VMamba-Tiny runs on KFuji at 373×548 (v5, v6 temporal PCAF, constant α, constant k). On `GPU_B`, 10 stub runs at 120×160 (heat-pulse vs. passive, cross-species, FLIR Person and Vehicle, with and without contrastive loss). The two MoCo runs (`--use-moco`) use the synchronised momentum encoder, so they differ from runs of earlier versions; `--moco-legacy-init` brings back the earlier start of Stage 2. In all five runs with contrastive loss, the RGB image is now mirrored together with the second thermal view | `datasets/KFuji_HiddenFruits_Ellipse`, `HiddenFruits_HeatPulse`, `HiddenFruits_Passive`, `FLIR_ADAS_Person`, `FLIR_ADAS_Vehicle`; `logs/physics_pretrain_combined`, `logs/physics_pretrain_flir_combined` | Datasets: step 1 (FLIR at 120×160). Checkpoints: step 2 |
+| `run_all_full_res.sh` | On `GPU_A`, 4 VMamba-Tiny runs on KFuji at 373×548 (v5, v6 temporal PCAF, constant α, constant k). On `GPU_B`, 10 stub runs at 120×160 (heat-pulse vs. passive, cross-species, FLIR Person and Vehicle, with and without contrastive loss). The 10 stub runs train Stage 1 with the present initial scale of the α and k output layers, so they differ from runs of earlier versions; `--legacy-head-init` added to their commands brings the earlier start back. The two MoCo runs (`--use-moco`) also use the synchronised momentum encoder and need `--moco-legacy-init` as well. In all five runs with contrastive loss, the RGB image is now mirrored together with the second thermal view | `datasets/KFuji_HiddenFruits_Ellipse`, `HiddenFruits_HeatPulse`, `HiddenFruits_Passive`, `FLIR_ADAS_Person`, `FLIR_ADAS_Vehicle`; `logs/physics_pretrain_combined`, `logs/physics_pretrain_flir_combined` | Datasets: step 1 (FLIR at 120×160). Checkpoints: step 2 |
 | `run_ablations.sh [alpha\|k]` | Constant-α and constant-k ablations on KFuji at 128×192 | `datasets/KFuji_HiddenFruits_Ellipse`; `logs/physics_pretrain_flir_combined` | Step 1; step 2 |
 | `run_scale_aware_pde.sh [heatpulse\|kfuji]` | The heat-pulse run (stub) and the v5 KFuji run of `run_all_full_res.sh`, each with and without `--scale-aware-pde`, seeds 42, 43, 44 (12 runs). The summary gives the scores, the mean and the spread of each variant, and the difference for each seed. For the finished heat-pulse runs it also runs `tools/eval_physics_maps.py` at the scales 0.75, 1 and 1.25, writes `physics_maps.txt` and `physics_maps.json` into the run folder, and prints α against the truth near object borders, one row per run and two rows for the references without a network. The first comparison that succeeds computes the loss optimum, the others read it from its `physics_maps.json`; without `Truth/` in the dataset this part is skipped with a message. On KFuji the option acts in Stage 2 only, because the Stage 1 checkpoint is trained without it, and the thermal frames there do not follow the heat equation | `datasets/HiddenFruits_HeatPulse`; `datasets/KFuji_HiddenFruits_Ellipse`, `logs/physics_pretrain_combined` | Step 1; step 2 |
 | `run_bboxGT.sh` | The 4 KFuji runs of `run_all_full_res.sh` with box masks and batch size 2 | `datasets/KFuji_HiddenFruits_BBox`; `logs/physics_pretrain_combined`, `logs/physics_pretrain_flir_combined` | Step 1; step 2 |
@@ -651,7 +655,18 @@ original settings are not recorded.
     ambient, and it cannot separate rates above about 0.8 per second on an evenly spaced clip of 8 frames
     over 31 s
 - **RGB branch** (2D convolutions) extracts spatial context
-- **Outputs:** per-pixel `α(x,y)`, `k(x,y)` maps + physics feature `f_phy [B, C, H, W]`
+- **Outputs:** per-pixel `α(x,y)`, `k(x,y)` maps + physics feature `f_phy [B, C, H, W]`. Each map is
+  `softplus(raw) + minimum` (α 1e-8, k 1e-5), where `raw` comes from a 1×1 convolution
+- **Initial scale of the two output layers:** they are scaled by their number of inputs, so the raw maps
+  start about one unit wide around zero. Earlier versions scaled them like every other convolution, by
+  their number of outputs, which is 1: 8 times larger at the width of 64. The physics loss then started
+  tens of times higher, the first optimiser step threw the raw k inside objects far below zero, and in
+  most runs measured it stayed there, because the softplus passes on almost no gradient so far below
+  zero, see
+  [Fitted α and k](../README.md#fitted-α-and-k-against-the-simulated-values). `--legacy-head-init`
+  (`tools/train_synthetic.py`, `tools/pretrain_physics_unlabeled.py`,
+  `tools/pretrain_physics_flir_combined.sh`, `train_privacy.py`) and `--legacy_head_init` (`train.py`)
+  reproduce the earlier start
 - **Stage 1 training:** PDE residual loss, no labels required: the mean of
   `(∂T/∂t − α∇²T + k(T − T_amb))²` over pixels and interior frames, computed with the frame times and
   zero-flux image borders. It needs at least 3 frames

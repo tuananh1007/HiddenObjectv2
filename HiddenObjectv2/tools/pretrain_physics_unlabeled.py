@@ -621,6 +621,11 @@ def main():
     parser.add_argument('--thermal-encoder', default='per_frame', choices=THERMAL_ENCODERS,
                         help='Thermal branch to pretrain (default per_frame). Must be the one '
                              'the checkpoint is used with in train_synthetic.py')
+    parser.add_argument('--legacy-head-init', action='store_true',
+                        help='Reproduce earlier runs: initialise the output layers of the alpha '
+                             'and k heads with the earlier, 8 times larger scale, with which k '
+                             'stayed at its lower limit inside objects in most runs measured '
+                             '(default: scaled by the number of inputs)')
     parser.add_argument('--crop-h',      type=int, default=None,
                         help='Random crop height (None = use full image)')
     parser.add_argument('--crop-w',      type=int, default=None,
@@ -678,7 +683,9 @@ def main():
     log.info(f'  Epochs:     {args.epochs}')
     log.info(f'  Batch size: {args.batch_size}')
     log.info(f'  LR:         {args.lr}')
-    log.info(f'  Encoder:    {args.thermal_encoder}')
+    log.info(f'  Encoder:    {args.thermal_encoder}'
+             + ('  (alpha and k output layers start with the scale of earlier versions: '
+                '--legacy-head-init)' if args.legacy_head_init else ''))
     log.info(f'  Frame step: {args.thermal_dt} s where a sample has no Times/ file')
     log.info('=' * 60)
     if still:
@@ -784,7 +791,8 @@ def main():
     encoder  = PhysicsEncoder(hidden_dim=64, out_dim=64,
                                num_temporal_frames=args.num_frames,
                                thermal_encoder=args.thermal_encoder,
-                               thermal_dt=args.thermal_dt).to(device)
+                               thermal_dt=args.thermal_dt,
+                               legacy_head_init=args.legacy_head_init).to(device)
     pde_loss = PDEResidualLoss(dt=args.thermal_dt, dx=1.0, smoothness_weight=0.01, range_weight=0.001).to(device)
     encoder_times = accepts_times(encoder)
     loss_times    = accepts_times(pde_loss)

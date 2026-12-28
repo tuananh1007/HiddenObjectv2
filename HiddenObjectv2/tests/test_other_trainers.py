@@ -98,6 +98,24 @@ def test_train_py_repeats_a_run_without_worker_processes(small_dir, tmp_path):
     assert all(torch.equal(a['model'][k], b['model'][k]) for k in a['model'])
 
 
+_ENCODER_SPY = '''
+from models.encoders.physics_encoder import PhysicsEncoder
+init = PhysicsEncoder.__init__
+def spy(self, *args, **kwargs):
+    print('LEGACY HEAD INIT', kwargs['legacy_head_init'], flush=True)
+    init(self, *args, **kwargs)
+    raise SystemExit(0)                 # the model is all this test needs: no training
+PhysicsEncoder.__init__ = spy
+'''
+
+
+@pytest.mark.parametrize('flag', [(), ('--legacy_head_init',)])
+def test_train_py_passes_the_initial_scale_of_the_output_layers_on(small_dir, tmp_path, flag):
+    out = _train_py(small_dir, tmp_path / 'run', '', _ENCODER_SPY, *flag)
+    assert out.count(f'LEGACY HEAD INIT {bool(flag)}') == 1
+    assert ('--legacy_head_init' in out) == bool(flag)
+
+
 # Scores of the validation epochs: the first one is the best, so that the model of the best
 # epoch is not the last one
 _FALLING_SCORES = '''
@@ -255,6 +273,8 @@ def test_privacy_training_prints_a_command_that_runs(small_dir, tmp_path):
     assert python == 'python' and os.path.basename(args[0]) == 'evaluate_privacy.py'
     assert args[args.index('--ckpt') + 1] == str(folder / 'ckpt' / 'best.pth')
     assert 'all weights matched' in run_tool(*args)
+    # A newly trained model records how its physics encoder started
+    assert torch.load(str(folder / 'ckpt' / 'best.pth'), map_location='cpu')['legacy_head_init'] is False
 
 
 @pytest.mark.parametrize('flag, pretrained', [((), True), (('--random-backbone',), False)])

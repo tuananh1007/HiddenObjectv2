@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Does --scale-aware-pde change the accuracy, and does it make alpha consistent across scales?
 # Trains two configurations of scripts/run_all_full_res.sh, each in two variants:
-#   default:     the physics loss takes a pixel size of 1 at every scale (the released runs)
+#   default:     the physics loss takes a pixel size of 1 at every scale, as in the released
+#                runs (the alpha and k output layers start with the present scale, see
+#                --legacy-head-init of tools/train_synthetic.py)
 #   scaleaware:  the same command with --scale-aware-pde
 # Seeds: 42, 43, 44 for both variants, so that the difference between the variants can be
 # set against the spread between seeds. The two runs of a seed start from the same weights
@@ -60,8 +62,9 @@
 #                               the segmentation too.
 #   fit                         what do the frames determine at all?
 # A model that had learned its physics loss would follow the loss optimum of the unit it was
-# trained in, scale by scale. The short runs tried do not. Compare the trend across scales only
-# for a model that is close to the optimum at all three. A network that ignores the scale looks
+# trained in, scale by scale. The short runs tried, all with --legacy-head-init, do not. Compare
+# the trend across scales only for a model that is close to the optimum at all three. A network
+# that ignores the scale looks
 # constant in source px, so compare the two variants with each other, over the seeds. The
 # background is in physics_maps.txt.
 #
@@ -336,8 +339,9 @@ if [ "$MAPS_SHOWN" -eq 1 ]; then
     echo "                          Stage 2, for the segmentation too."
     echo "    fit                   what the frames determine at all, from the heat equation alone"
     echo "  A model that had learned its physics loss would follow the loss optimum in the unit it was"
-    echo "  trained in, scale by scale; the short runs tried do not. Compare the trend only for a run"
-    echo "  that is close to it at all three scales. A network that ignores the scale is constant in"
+    echo "  trained in, scale by scale; the short runs tried, all with --legacy-head-init, do not."
+    echo "  Compare the trend only for a run that is close to it at all three scales. A network that"
+    echo "  ignores the scale is constant in"
     echo "  source px, so the option shows an effect only if the two variants differ by more than"
     echo "  their seeds do."
     echo "  Background, k and more: logs/<run>/physics_maps.txt"

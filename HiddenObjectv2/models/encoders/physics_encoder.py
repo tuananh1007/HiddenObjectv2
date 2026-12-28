@@ -407,6 +407,9 @@ class PhysicsEncoder(nn.Module):
     takes sequences of any length. use_factored_conv3d=True is an older alias for
     thermal_encoder='factored3d'. thermal_dt is the frame interval in seconds
     assumed by the features mode when forward() is not given times.
+    legacy_head_init=True starts the output layers of the two heads as earlier
+    versions did (see _init_weights); it only matters for a model that is trained
+    from its random initialisation.
     """
 
     def __init__(
@@ -423,6 +426,7 @@ class PhysicsEncoder(nn.Module):
         ablate_k: bool = False,          # Ablation: replace learned k_map with constant k_min
         thermal_encoder: str = 'per_frame',  # 'per_frame' | 'factored3d' | 'features'
         thermal_dt: float = 0.1,         # frame interval (s) when no times are given
+        legacy_head_init: bool = False,  # initialise the alpha and k output layers as earlier versions did
     ):
         super().__init__()
 
@@ -530,12 +534,31 @@ class PhysicsEncoder(nn.Module):
             else _TemporalProjPerFrame(hidden_dim * 2, out_dim)
         )
 
-        self._init_weights()
+        self._init_weights(legacy_head_init)
 
-    def _init_weights(self):
+    def _init_weights(self, legacy_head_init: bool = False):
+        """
+        Kaiming initialisation of every convolution; BatchNorm starts as the identity.
+
+        The 1x1 output layers of the alpha and k heads are scaled by their number of
+        inputs (fan_in), every other convolution by its number of outputs (fan_out).
+        With fan_out a layer with one output channel gets the standard deviation
+        sqrt(2) whatever its width: 8 times the fan_in value at hidden_dim 64. The raw
+        maps then start tens of units wide, the physics loss starts tens of times
+        higher, the first optimiser steps can throw the raw values of k inside objects
+        far below zero, and the softplus passes on almost no gradient that could bring
+        them back: k then often stays at k_min there, and alpha takes over its part of
+        the cooling. With fan_in the raw maps start about one unit wide around zero.
+
+        legacy_head_init=True uses fan_out for the two output layers too, as earlier
+        versions did. Both rules draw the same random numbers: the two output layers
+        differ by the constant factor sqrt(hidden_dim) and every other weight is the same.
+        """
+        heads = () if legacy_head_init else (self.alpha_head[-1], self.k_head[-1])
         for m in self.modules():
             if isinstance(m, (nn.Conv2d, nn.Conv3d)):
-                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
+                mode = 'fan_in' if any(m is head for head in heads) else 'fan_out'
+                nn.init.kaiming_normal_(m.weight, mode=mode, nonlinearity='relu')
                 if m.bias is not None:
                     nn.init.zeros_(m.bias)
             elif isinstance(m, (nn.BatchNorm2d, nn.BatchNorm3d)):

@@ -61,7 +61,18 @@ Controls:
                        momentum encoder at the start of Stage 2. Earlier versions
                        behaved this way: the momentum encoder then starts Stage 2
                        without the weights of Stage 1 or --stage2-only. Only for
-                       reproducing earlier runs.
+                       reproducing earlier runs, which also need
+                       --legacy-head-init: the momentum encoder then keeps
+                       randomly initialised output layers.
+  --legacy-head-init   initialise the output layers of the alpha and k heads of the
+                       physics encoder as earlier versions did, 8 times larger.
+                       With that start, k stayed at its lower limit inside
+                       objects in most runs measured (README, "Numbers That
+                       Differ from Earlier Versions"). No effect on weights that
+                       --stage2-only loads; with --use-moco --moco-legacy-init
+                       the momentum encoder keeps its random output layers, so
+                       the option matters there too. Only for reproducing
+                       earlier runs.
 
 Checkpoint contents (all files):
   epoch          global epoch (for Stage 1 files, the Stage 1 epoch)
@@ -71,6 +82,11 @@ Checkpoint contents (all files):
                  build_model_from_checkpoint().
   time_mode      the --time-mode the model was trained with
   moco_legacy_init  whether --moco-legacy-init was given
+  legacy_head_init  whether --legacy-head-init was given (absent from files
+                 that this script wrote before the option existed, which all
+                 used that start). After --stage2-only it says nothing about
+                 the physics encoder, whose weights came from the file given
+                 there: look at that file.
   count_follows_crop, scale_aware_pde  whether these options were given (absent
                  from files written before they existed: not given)
   best.pth adds  miou, object_iou  (on the split that selected it)
@@ -274,6 +290,11 @@ def _build_vmamba(backbone_name: str, pretrained=None):
 # Model wrapper
 # ===========================================================================
 
+# Constructor arguments of SyntheticModel that only choose the initial weights. They
+# are not part of model_config: a checkpoint holds every weight.
+_INIT_ONLY_ARGS = ('pretrained_backbone', 'legacy_head_init')
+
+
 class SyntheticModel(nn.Module):
     """Full physics-guided pipeline; backbone is either StubBackbone or VMamba."""
 
@@ -305,12 +326,14 @@ class SyntheticModel(nn.Module):
         thermal_encoder: str = 'per_frame',  # 'per_frame' | 'factored3d' | 'features'
         w_pde: float = 0.1,           # weight of the PDE loss in Stage 2
         pretrained_backbone: bool = True,  # load ImageNet weights into a VMamba backbone
+        legacy_head_init: bool = False,    # PhysicsEncoder: output layers start as in earlier versions
     ):
         # Every constructor argument, so that a checkpoint can rebuild this model
-        # (see build_model_from_checkpoint), except pretrained_backbone, which only says
-        # where the initial weights come from. Taken before any other local exists.
+        # (see build_model_from_checkpoint), except pretrained_backbone and
+        # legacy_head_init, which only say where the initial weights come from.
+        # Taken before any other local exists.
         _args = {k: v for k, v in locals().items()
-                 if k not in ('self', '__class__', 'pretrained_backbone')}
+                 if k not in ('self', '__class__') + _INIT_ONLY_ARGS}
         super().__init__()
         if temporal_pcaf and thermal_encoder == 'features':
             raise ValueError("temporal_pcaf needs per-frame features, which "
@@ -330,6 +353,7 @@ class SyntheticModel(nn.Module):
             ablate_k=ablate_k,
             thermal_encoder=thermal_encoder,
             thermal_dt=thermal_dt,
+            legacy_head_init=legacy_head_init,
         )
 
         # Count-Guided Spatial Attention: inserted between PhysicsEncoder and PCAF.
@@ -673,7 +697,7 @@ def build_model_from_checkpoint(ckpt, **overrides):
 
     defaults = {name: par.default for name, par in
                 inspect.signature(SyntheticModel.__init__).parameters.items()
-                if name not in ('self', 'pretrained_backbone')}
+                if name not in ('self',) + _INIT_ONLY_ARGS}
 
     overrides = {k: v for k, v in overrides.items() if v is not None}
     unknown = sorted(set(overrides) - set(defaults) - set(_CONFIG_EXTRAS))
@@ -1140,6 +1164,11 @@ def main():
                         help='With --use-moco: reproduce earlier runs, in which the momentum '
                              'encoder kept its random initialisation at the start of Stage 2 '
                              '(default: it is copied from the query encoder there)')
+    parser.add_argument('--legacy-head-init', action='store_true',
+                        help='Reproduce earlier runs: initialise the output layers of the alpha '
+                             'and k heads of the physics encoder with the earlier, 8 times larger '
+                             'scale, with which k stayed at its lower limit inside objects in '
+                             'most runs measured (default: scaled by the number of inputs)')
     parser.add_argument('--ablate-alpha', action='store_true',
                         help='Ablation: replace learned alpha_map with constant alpha_min')
     parser.add_argument('--ablate-k',     action='store_true',
@@ -1382,6 +1411,14 @@ def main():
                  'randomly initialised physics encoder and not re-synchronised with the weights of '
                  'Stage 1 or --stage2-only: it starts Stage 2 from the random initialisation (or from '
                  'the momentum encoder in the --stage2-only checkpoint, if that holds one).')
+    if args.legacy_head_init:
+        log.info('  [LEGACY]      the alpha and k output layers of the physics encoder start with '
+                 'the scale of earlier versions (--legacy-head-init)')
+        if args.stage2_only:
+            log.info('                --stage2-only replaces these weights where the checkpoint holds '
+                     'them, so the option changes '
+                     + ('only a momentum encoder that the checkpoint does not hold'
+                        if args.use_moco and args.moco_legacy_init else 'nothing then'))
     if args.ablate_alpha or args.ablate_k:
         flags = []
         if args.ablate_alpha: flags.append('alpha=const(alpha_min)')
@@ -1414,12 +1451,14 @@ def main():
         thermal_encoder=args.thermal_encoder,
         w_pde=args.w_pde,
         pretrained_backbone=not args.random_backbone,
+        legacy_head_init=args.legacy_head_init,
     ).to(device)
     # Stored in every checkpoint; read by build_model_from_checkpoint()
     ckpt_meta = {
         'model_config': {**model.model_config, 'data': data_dir_arg, 'num_frames': args.num_frames},
         'time_mode':    args.time_mode,
         'moco_legacy_init': args.moco_legacy_init,
+        'legacy_head_init': args.legacy_head_init,
         'count_follows_crop': args.count_follows_crop,
         'scale_aware_pde':  args.scale_aware_pde,
     }

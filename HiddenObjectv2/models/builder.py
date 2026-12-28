@@ -139,6 +139,7 @@ class HiddenObjectsTask2(nn.Module):
             num_temporal_frames=cfg.num_temporal_frames,
             ablate_alpha=getattr(cfg, 'ablate_alpha', False),
             ablate_k=getattr(cfg, 'ablate_k', False),
+            legacy_head_init=getattr(cfg, 'legacy_head_init', False),
         )
 
         # ------------------------------------------------------------------

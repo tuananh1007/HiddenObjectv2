@@ -90,6 +90,11 @@ parser.add_argument('--ablate_alpha', action='store_true',
                     help='Ablation: replace learned alpha_map with constant alpha_min')
 parser.add_argument('--ablate_k',     action='store_true',
                     help='Ablation: replace learned k_map with constant k_min')
+parser.add_argument('--legacy_head_init', action='store_true',
+                    help='Reproduce earlier runs: initialise the output layers of the alpha and k '
+                         'heads of the physics encoder with the earlier, 8 times larger scale '
+                         '(default: scaled by the number of inputs). No effect on weights that '
+                         'a checkpoint provides')
 parser.add_argument('--random_backbone', action='store_true',
                     help='Start the VMamba backbone from random weights. Without this flag its '
                          'pretrained weights are loaded, and a file that is missing or does '
@@ -204,6 +209,10 @@ with Engine(custom_parser=parser) as engine:
         config.log_dir_link   = config.log_dir   # else the default log folder becomes a link to this one
         config.log_file       = osp.join(config.log_dir, f'log_ablate_k.log')
         logger.info('[Ablation] k_map will be held constant at k_min.')
+    if args.legacy_head_init:
+        config.legacy_head_init = True
+        logger.info('[Legacy] the alpha and k output layers of the physics encoder start with '
+                    'the scale of earlier versions (--legacy_head_init).')
 
     cudnn.benchmark = True
     seed = config.seed + (engine.local_rank if engine.distributed else 0)

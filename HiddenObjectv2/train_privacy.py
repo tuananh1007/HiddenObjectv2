@@ -24,7 +24,9 @@ is rebuilt from the settings stored in that checkpoint (thermal encoder, tempora
 ...) and every weight has to fit; otherwise the script stops. For a checkpoint without
 stored settings, --backbone, --num-frames, --img-h and --img-w describe the model.
 Without --resume a new model is trained, whose vmamba_* backbone starts from its ImageNet
-weights, or from random weights with --random-backbone.
+weights, or from random weights with --random-backbone. --legacy-head-init gives the
+output layers of its physics encoder the initial scale of earlier versions; the
+checkpoints of such a run record the choice as legacy_head_init.
 
 The person frames come from <flir-dir>/train.txt. evaluate_privacy.py scores
 <flir-dir>/test.txt, so the suppression is measured on frames that were not trained
@@ -295,6 +297,11 @@ def parse_args():
                         'ImageNet weights are loaded, and a file that is missing or does not '
                         'fit is an error (the stub has no pretrained weights). Not allowed with '
                         '--resume, which takes all weights from the checkpoint')
+    p.add_argument('--legacy-head-init', action='store_true',
+                   help='Without --resume: initialise the output layers of the alpha and k heads '
+                        'of the physics encoder with the earlier, 8 times larger scale, to '
+                        'reproduce earlier runs (default: scaled by the number of inputs). Not '
+                        'allowed with --resume, which takes all weights from the checkpoint')
     p.add_argument('--num-frames',    type=int, default=4)
     p.add_argument('--img-h',         type=int, default=120)
     p.add_argument('--img-w',         type=int, default=160)
@@ -332,6 +339,9 @@ def parse_args():
         p.error('--thermal-dt must be positive')
     if args.random_backbone and args.resume:
         p.error('--random-backbone cannot be combined with --resume: all weights come from the '
+                'checkpoint')
+    if args.legacy_head_init and args.resume:
+        p.error('--legacy-head-init cannot be combined with --resume: all weights come from the '
                 'checkpoint')
     return args
 
@@ -416,11 +426,16 @@ def main():
             w_contrast=0.0,
             thermal_dt=args.thermal_dt,
             pretrained_backbone=not args.random_backbone,
+            legacy_head_init=args.legacy_head_init,
         ).to(device)
     # Stored in every checkpoint, so that evaluate_privacy.py can rebuild the model. The
     # split that selects best.pth is added below
     ckpt_meta = {'model_config': {**model.model_config, 'data': data_dir_arg,
                                   'num_frames': args.num_frames}}
+    if not args.resume:
+        # How the physics encoder started. With --resume its weights come from that file,
+        # which is the place to look
+        ckpt_meta['legacy_head_init'] = args.legacy_head_init
     log.info(f'  Model built in {time.time() - t0:.1f}s')
     total_params = sum(p.numel() for p in model.parameters()) / 1e6
     log.info(f'  Total params: {total_params:.2f}M')
@@ -499,6 +514,9 @@ def main():
     log.info('=' * 65)
     log.info('  HiddenObject — Privacy-Suppression Training')
     log.info(f'  Device:         {device}')
+    if args.legacy_head_init:
+        log.info('  Physics encoder: the alpha and k output layers start with the scale of '
+                 'earlier versions (--legacy-head-init)')
     log.info(f'  Backbone:       {args.backbone}'
              + ('  (random weights: --random-backbone)'
                 if args.random_backbone and args.backbone != 'stub' else ''))
