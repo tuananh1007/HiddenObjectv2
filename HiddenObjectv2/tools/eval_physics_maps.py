@@ -611,6 +611,9 @@ def load_encoder(path, device, **overrides):
     else:
         # Files without the entry were written before the option existed, or by train_privacy.py
         trained_in = SOURCE if ckpt.get('scale_aware_pde', False) else RESCALED
+    if isinstance(ckpt, dict) and ckpt.get('border_aware_pde', False):
+        notes.append('trained with --border-aware-pde: the loss optimum shown is that of the '
+                     'loss without the option')
     if cfg['time_mode'] not in (None, 'none'):
         notes.append(f'trained with --time-mode {cfg["time_mode"]}, but given the frames as recorded')
     if cfg['w_pde'] == 0:

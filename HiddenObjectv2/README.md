@@ -89,6 +89,7 @@ layers, see `--legacy-head-init`, for `--use-moco` runs, see `--moco-legacy-init
 | `--val-file FILE` | `<data-dir>/val.txt` if it exists | Split that selects `best.pth`; the test split is then scored once, after training. The run stops if the list is empty or shares samples with the training or test split. `none`: do not use `<data-dir>/val.txt`; the test split then selects |
 | `--count-follows-crop` | off | Multiply the object count of a training sample by the share of the object pixels (labels other than 0 and 255) that its random crop shows. Mirrored objects in the border of an image that is smaller than the crop count too, so the target can exceed the stored count. Without it, the target is the count of the whole image |
 | `--scale-aware-pde` | off | Give the physics loss the pixel size of the randomly rescaled training image, so that α is in pixels² per second of the stored image at every scale. Without it, the pixel size is 1. `--stage2-only` warns if the checkpoint and the run differ in this |
+| `--border-aware-pde` | off | Physics loss for the background next to hot objects, where the plain loss leaves α near zero (`PDEResidualLoss(decoupled=True, k_edge_weight=30)`, see [PhysicsEncoder](#physicsencoder)). In both stages. Needs `--num-frames` 4 or more; an error with `--ablate-alpha` or `--ablate-k`. The checkpoint records it as `border_aware_pde`, and `--stage2-only` warns if the checkpoint and the run differ in this. The `pde=` value in the log includes the added term |
 | `--moco-legacy-init` | off | With `--use-moco`: leave the momentum encoder at its random initialisation when Stage 2 starts. By default it is copied from the physics encoder there, after Stage 1 or `--stage2-only`. Earlier versions did not do that; this flag together with `--legacy-head-init` reproduces their behaviour, because the momentum encoder then keeps randomly initialised α and k output layers |
 | `--legacy-head-init` | off | Initialise the 1×1 output layers of the α and k heads of the physics encoder as earlier versions did, 8 times larger than now. With that start k stayed at its lower limit inside objects in most runs measured, see [PhysicsEncoder](#physicsencoder). Every other initial weight is the same with and without the flag. No effect on weights that `--stage2-only` loads; with `--use-moco --moco-legacy-init` the momentum encoder keeps its random output layers unless the checkpoint holds a momentum encoder, so the flag matters there too. The checkpoint records the flag as `legacy_head_init`; a file of `tools/train_synthetic.py` without this entry had the earlier start. After `--stage2-only` the entry says nothing about the loaded encoder: look at the Stage 1 checkpoint. `tools/pretrain_physics_unlabeled.py` stores the flag under `args`, `train_privacy.py` stores it without `--resume`, and `train.py` only logs it |
 | `--random-backbone` | off | Start a VMamba backbone from random weights. Without it, ImageNet weights that are missing or do not fit are an error, also with `--stage2-only`, which loads no backbone weights from a physics checkpoint |
@@ -670,6 +671,20 @@ original settings are not recorded.
 - **Stage 1 training:** PDE residual loss, no labels required: the mean of
   `(∂T/∂t − α∇²T + k(T − T_amb))²` over pixels and interior frames, computed with the frame times and
   zero-flux image borders. It needs at least 3 frames
+- **Next to hot objects** the background takes up heat by diffusion and loses it by cooling, the two
+  terms of the equation nearly cancel, and a network that is a few percent off balance lowers its loss
+  by shrinking both maps: the plain loss leaves α of the background near zero there, with a low k.
+  `--border-aware-pde` (`tools/train_synthetic.py` only) sets two options of `PDEResidualLoss`.
+  `decoupled=True` gives k the gradient of the residual that the best α ≥ 0 of each pixel would leave;
+  the value of the loss and the gradient of α do not change. `k_edge_weight=30` adds a term that holds
+  k level except across sharp temperature steps (its weight falls to 0.37 at a step of `k_edge_scale`,
+  2 degrees). In the short runs measured
+  this brought α of the background within 3 pixels of objects from 0.001 to 0.003 times the truth to
+  0.14 to 0.35, with the pixel at the object still at 0.05 to 0.09, and raised α of the objects near borders from
+  0.8 to 1.1 times the truth to 1.5 to 2.1, see
+  [Fitted α and k](../README.md#fitted-α-and-k-against-the-simulated-values). The weight was chosen
+  on objects tens of degrees warmer than the background; where the contrast is a few degrees it can
+  pull k towards one value over the image (calculated, not trained)
 
 ### Count-Guided Spatial Attention (CGA)
 

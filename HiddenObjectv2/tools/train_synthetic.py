@@ -38,6 +38,22 @@ Image size: training uses random crops of --img-h x --img-w, taken after rescali
                        the stored image at every scale. Without it, the pixel
                        size is 1 at every scale.
 
+Physics loss next to objects:
+  --border-aware-pde   in the background beside a hot object the two terms of the
+                       equation nearly cancel, and the plain residual settles on
+                       alpha near 0 with a low k there. With this option k is
+                       trained on the residual that the best alpha would leave,
+                       and is held level between thermal edges
+                       (PDEResidualLoss(decoupled=True, k_edge_weight=30)), in
+                       both stages. It needs --num-frames 4 or more and cannot
+                       be combined with --ablate-alpha or --ablate-k. The
+                       weight was chosen on heat-pulse scenes, whose objects
+                       are tens of degrees warmer than the background; with a
+                       contrast of a few degrees it can pull k towards one
+                       value over the image. The pde= value in the log then
+                       includes that term, so it is not comparable with a run
+                       without the option.
+
 Time:
   --thermal-dt S       seconds between frames (default 0.1) for samples without a
                        Times/<sample>.npy file. Times/ files take precedence.
@@ -87,8 +103,9 @@ Checkpoint contents (all files):
                  used that start). After --stage2-only it says nothing about
                  the physics encoder, whose weights came from the file given
                  there: look at that file.
-  count_follows_crop, scale_aware_pde  whether these options were given (absent
-                 from files written before they existed: not given)
+  count_follows_crop, scale_aware_pde, border_aware_pde  whether these options
+                 were given (absent from files written before they existed: not
+                 given)
   best.pth adds  miou, object_iou  (on the split that selected it)
   s1_epoch_*.pth and s2_epoch_*.pth add  stage, opt_state
   s2_epoch_*.pth adds  best_miou, best_epoch
@@ -294,6 +311,12 @@ def _build_vmamba(backbone_name: str, pretrained=None):
 # are not part of model_config: a checkpoint holds every weight.
 _INIT_ONLY_ARGS = ('pretrained_backbone', 'legacy_head_init')
 
+# k_edge_weight of the physics loss with --border-aware-pde, with the default
+# k_edge_scale of 2 degrees. Both were chosen on simulated heat-pulse scenes, whose
+# objects are tens of degrees warmer than the background; see PDEResidualLoss for
+# other contrasts.
+BORDER_AWARE_K_EDGE_W = 30.0
+
 
 class SyntheticModel(nn.Module):
     """Full physics-guided pipeline; backbone is either StubBackbone or VMamba."""
@@ -313,6 +336,9 @@ class SyntheticModel(nn.Module):
         thermal_dx: float = 1.0,
         pde_smooth_w: float = 0.01,
         pde_range_w: float = 0.001,
+        pde_decoupled: bool = False,   # PDEResidualLoss(decoupled=...)
+        pde_k_edge_w: float = 0.0,     # PDEResidualLoss(k_edge_weight=...)
+        pde_k_edge_scale: float = 2.0, # PDEResidualLoss(k_edge_scale=...)
         backbone_type: str = 'stub',  # 'stub' | 'vmamba_tiny' | 'vmamba_small'
         temporal_pcaf: bool = False,  # enable temporal decay trajectory attention
         w_contrast: float = 0.0,      # weight for SimCLR contrastive loss
@@ -394,6 +420,9 @@ class SyntheticModel(nn.Module):
             dt=thermal_dt, dx=thermal_dx,
             smoothness_weight=pde_smooth_w,
             range_weight=pde_range_w,
+            decoupled=pde_decoupled,
+            k_edge_weight=pde_k_edge_w,
+            k_edge_scale=pde_k_edge_scale,
         )
         self.seg_criterion   = nn.CrossEntropyLoss(ignore_index=255)
         self.count_criterion = nn.L1Loss()
@@ -609,7 +638,8 @@ _CONFIG_EXTRAS = ('data', 'num_frames')
 # other setting such an override is an error.
 _RUNTIME_KEYS = (
     'img_size', 'num_temporal_frames', 'num_frames', 'data', 'thermal_dt', 'thermal_dx',
-    'pde_smooth_w', 'pde_range_w', 'w_pde', 'w_contrast', 'contrastive_temp',
+    'pde_smooth_w', 'pde_range_w', 'pde_decoupled', 'pde_k_edge_w', 'pde_k_edge_scale',
+    'w_pde', 'w_contrast', 'contrastive_temp',
     'use_moco', 'moco_queue_size', 'moco_momentum', 'moco_proj_dim',
 )
 
@@ -1192,6 +1222,13 @@ def main():
                         help='Give the physics loss the pixel size of the randomly rescaled '
                              'training image, so that alpha is in pixels^2/s of the stored image '
                              'at every scale (default: pixel size 1 at every scale)')
+    parser.add_argument('--border-aware-pde', action='store_true',
+                        help='Physics loss for the background next to objects: k is trained on '
+                             'the residual that the best alpha would leave, and is held level '
+                             f'between thermal edges (weight {BORDER_AWARE_K_EDGE_W:g}, chosen '
+                             'for heat-pulse scenes; it can flatten k where objects are only a '
+                             'few degrees warmer). Needs --num-frames 4 or more; not with '
+                             '--ablate-alpha or --ablate-k (default: the plain residual)')
     parser.add_argument('--w-pde',        type=float, default=0.1,
                         help='Weight of the PDE residual loss in Stage 2 (default: 0.1)')
     parser.add_argument('--thermal-dt',   type=float, default=0.1,
@@ -1215,6 +1252,12 @@ def main():
                      '--thermal-encoder features does not produce')
     if not args.thermal_dt > 0:
         parser.error('--thermal-dt must be positive')
+    if args.border_aware_pde and args.num_frames < 4:
+        parser.error('--border-aware-pde needs --num-frames 4 or more: one alpha fits a single '
+                     'interior frame, and k would not be trained')
+    if args.border_aware_pde and (args.ablate_alpha or args.ablate_k):
+        parser.error('--border-aware-pde cannot be combined with --ablate-alpha or --ablate-k: '
+                     'it trains k for the alpha that fits best, which needs both maps trained')
     # With both maps constant the PDE loss depends on no weight: Stage 1 cannot train anything.
     skip_stage1 = args.ablate_alpha and args.ablate_k and not args.stage2_only
     if skip_stage1 and args.stage1_only:
@@ -1395,6 +1438,9 @@ def main():
         log.info('  Count target: scaled by the share of the object pixels in the training crop')
     if args.scale_aware_pde:
         log.info('  Physics loss: pixel size follows the training scale (alpha in source pixels^2/s)')
+    if args.border_aware_pde:
+        log.info(f'  Physics loss: k trained on the residual left by the best alpha, and held level '
+                 f'between thermal edges (weight {BORDER_AWARE_K_EDGE_W:g})')
     if args.fix_gamma0:
         log.info('  [CONTROL]     gate scalar gamma fixed at 0')
     if args.w_contrast > 0:
@@ -1450,6 +1496,8 @@ def main():
         thermal_dt=args.thermal_dt,
         thermal_encoder=args.thermal_encoder,
         w_pde=args.w_pde,
+        pde_decoupled=args.border_aware_pde,
+        pde_k_edge_w=BORDER_AWARE_K_EDGE_W if args.border_aware_pde else 0.0,
         pretrained_backbone=not args.random_backbone,
         legacy_head_init=args.legacy_head_init,
     ).to(device)
@@ -1461,6 +1509,7 @@ def main():
         'legacy_head_init': args.legacy_head_init,
         'count_follows_crop': args.count_follows_crop,
         'scale_aware_pde':  args.scale_aware_pde,
+        'border_aware_pde': args.border_aware_pde,
     }
     log.info(f'  Model built in {time.time()-_t0:.1f}s')
 
@@ -1483,6 +1532,11 @@ def main():
             log.info(f'    WARNING: {with_} uses --scale-aware-pde and {without} does not: alpha is '
                      f'in source pixels^2/s in the one, in pixels^2/s of the rescaled image in the '
                      f'other.')
+        if bool(ckpt.get('border_aware_pde', False)) != args.border_aware_pde:
+            with_, without = (('this run', 'the checkpoint') if args.border_aware_pde else
+                              ('the checkpoint', 'this run'))
+            log.info(f'    WARNING: {with_} uses --border-aware-pde and {without} does not: the '
+                     f'two physics losses ask for different maps next to objects.')
         log.info('    Weights loaded.\n')
     elif skip_stage1:
         log.info('--- Skipping Stage 1: --ablate-alpha and --ablate-k hold both maps constant, '

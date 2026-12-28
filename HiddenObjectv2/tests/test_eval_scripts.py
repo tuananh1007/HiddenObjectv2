@@ -249,7 +249,9 @@ def test_evaluation_tools_agree_on_a_dataset_with_255(tmp_path, heat_pulse_dir, 
               for line in text.splitlines() if line.startswith(('mIoU', '  background', '  fruit'))}
     assert scores['mIoU'] == pytest.approx((scores['background'] + scores['fruit']) / 2, abs=1e-4)
     out = run_tool('tools/eval_cross_material.py', *args)
-    assert f'{100 * scores["mIoU"]:.1f}' in out
+    # The first tool prints 4 decimals; a rounded string need not appear in the other output
+    result = next(line for line in out.splitlines() if line.startswith('RESULT'))
+    assert float(result.split('mIoU=')[1].split()[0]) == pytest.approx(scores['mIoU'], abs=1e-4)
 
 
 @pytest.mark.parametrize('tool, key', [('eval_cross_material', 'mean_obj_IoU'),

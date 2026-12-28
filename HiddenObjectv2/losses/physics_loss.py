@@ -27,6 +27,8 @@ Reference:
   PDE residual loss — Eq. (1) and Eq. (2) in the paper.
 """
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -98,6 +100,41 @@ class PDEResidualLoss(nn.Module):
                            normalization (can leave at 1.0 if unknown).
         smoothness_weight: Weight for spatial smoothness of alpha, k maps.
         range_weight:      Weight for physical-range regularization.
+        decoupled:         Train k on the residual that the best alpha would leave
+                           (see below). Default False.
+        k_edge_weight:     Weight of the term that holds k level between thermal
+                           edges (see below). Default 0: no such term.
+        k_edge_scale:      Temperature step, in degrees, across which the weight of
+                           that term falls to 1/e (0.37).
+
+    Next to a hot object the background takes up heat by diffusion and loses it by
+    cooling, and alpha·∇²T and k·(T − T_amb) are each several times larger than ∂T/∂t
+    there. The residual is their small difference, so maps that are a few percent off
+    balance cost more than alpha = 0 with a k near that of the object, and training ends
+    at alpha near 0 with a k that low or lower. The two options below are meant for
+    that zone and are to be used together:
+
+    decoupled=True leaves the value of the loss and the gradient that alpha receives as
+    they are. k receives the gradient of the residual minimised over alpha >= 0 at each
+    pixel, so an alpha that is off balance does not push k down. Wherever the predicted
+    alpha equals that minimiser the gradient of k is the same as without the option.
+    The option assumes that alpha is trained: with an alpha that is held constant, k
+    would be fitted to an alpha that the model does not produce. It needs at least two
+    interior frames (T >= 4) that differ: one alpha fits a single frame, or several
+    identical ones, at most pixels, and k would receive no gradient there.
+
+    k_edge_weight > 0 adds k_edge_weight · (sum of w · |difference of k| over the pairs
+    of horizontal and of vertical neighbours) / (number of pixels), with
+    w = exp(−|difference of the mean interior frame| / k_edge_scale): a change of k
+    costs little across a sharp temperature step and much where the temperature is
+    level. The equation leaves k nearly free in the warm zone around an object; this
+    term pulls it towards the k of the background beyond. The pull is weak in the one
+    or two pixels at the object, where the temperature is steepest. Differences are
+    taken between pixels of the image as given, whatever pixel_size is. The term is in
+    units of k and the scale in degrees, while the residual grows with the square of
+    the temperature contrast: with a weight and a scale chosen on objects tens of
+    degrees warmer than the background, the term can outweigh the residual where the
+    contrast is a few degrees and pull k towards one value over the whole image.
     """
 
     def __init__(
@@ -106,13 +143,22 @@ class PDEResidualLoss(nn.Module):
         dx: float = 1.0,
         smoothness_weight: float = 0.01,
         range_weight: float = 0.001,
+        decoupled: bool = False,
+        k_edge_weight: float = 0.0,
+        k_edge_scale: float = 2.0,
     ):
         super().__init__()
+        if not (0 <= k_edge_weight < math.inf and 0 < k_edge_scale < math.inf):
+            raise ValueError(f'k_edge_weight must be finite and >= 0 and k_edge_scale finite '
+                             f'and > 0, got {k_edge_weight} and {k_edge_scale}')
 
         self.dt = dt
         self.dx = dx
         self.smoothness_weight = smoothness_weight
         self.range_weight = range_weight
+        self.decoupled = decoupled
+        self.k_edge_weight = k_edge_weight
+        self.k_edge_scale = k_edge_scale
 
         # 5-point discrete Laplacian kernel: ∇²T ≈ conv(T, K) / dx²
         lap = torch.tensor(
@@ -226,6 +272,27 @@ class PDEResidualLoss(nn.Module):
         gy = F.conv2d(param, self.sobel_y.to(param.dtype))
         return (gx ** 2 + gy ** 2).mean()
 
+    def _k_edge(self, k: torch.Tensor, T_seq: torch.Tensor) -> torch.Tensor:
+        """
+        Sum of the absolute differences of k over the pairs of horizontal and of vertical
+        neighbours, each weighted by exp(−|temperature difference| / k_edge_scale) of the
+        mean interior frame, divided by the number of pixels.
+
+        Args:
+            k:     [B, 1, H, W]
+            T_seq: [B, T, H, W], T >= 3
+        Returns:
+            scalar loss
+        """
+        guide = T_seq[:, 1:-1].mean(dim=1, keepdim=True).detach()
+        total = k.new_zeros(())
+        for dim in (2, 3):
+            n = k.shape[dim] - 1
+            step_k = k.narrow(dim, 1, n) - k.narrow(dim, 0, n)
+            step_T = guide.narrow(dim, 1, n) - guide.narrow(dim, 0, n)
+            total = total + (torch.exp(-step_T.abs() / self.k_edge_scale) * step_k.abs()).sum()
+        return total / k.numel()
+
     @staticmethod
     def _range_penalty(alpha: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
         """
@@ -316,8 +383,22 @@ class PDEResidualLoss(nn.Module):
         k_exp     = k.squeeze(1).unsqueeze(1).expand_as(dT_dt)      # [B, T-2, H, W]
 
         # Residual: ∂T/∂t − alpha·∇²T + k·(T − T_amb) = 0
-        residual  = dT_dt - alpha_exp * lap + k_exp * excess
-        pde_loss  = (residual ** 2).mean()
+        if self.decoupled:
+            if T < 4:
+                raise ValueError(f'decoupled=True needs at least 4 frames, got {T}')
+            # alpha: the gradient of the plain residual, with k held
+            residual = dT_dt - alpha_exp * lap + k_exp.detach() * excess
+            pde_loss = (residual ** 2).mean()
+            # k: the gradient of the residual that the best alpha >= 0 of each pixel leaves.
+            # Adding a term minus its own value changes the gradient and not the loss.
+            target   = dT_dt + k_exp * excess               # what alpha·∇²T has to explain
+            best     = F.relu((lap * target).sum(1, keepdim=True)) / (
+                (lap ** 2).sum(1, keepdim=True) + torch.finfo(lap.dtype).tiny)
+            left     = ((target - best * lap) ** 2).mean()
+            pde_loss = pde_loss + (left - left.detach())
+        else:
+            residual  = dT_dt - alpha_exp * lap + k_exp * excess
+            pde_loss  = (residual ** 2).mean()
 
         # ------------------------------------------------------------------
         # Smoothness regularization
@@ -342,8 +423,12 @@ class PDEResidualLoss(nn.Module):
             'pde':    pde_loss.item(),
             'smooth': smooth_loss.item(),
             'range':  range_loss.item(),
-            'total':  total.item(),
         }
+        if self.k_edge_weight > 0:
+            k_edge_loss = self._k_edge(k, T_seq)
+            total = total + self.k_edge_weight * k_edge_loss
+            losses_dict['k_edge'] = k_edge_loss.item()
+        losses_dict['total'] = total.item()
 
         return total, losses_dict
 
