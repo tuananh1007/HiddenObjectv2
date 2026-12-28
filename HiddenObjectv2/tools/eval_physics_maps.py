@@ -611,6 +611,8 @@ def load_encoder(path, device, **overrides):
     else:
         # Files without the entry were written before the option existed, or by train_privacy.py
         trained_in = SOURCE if ckpt.get('scale_aware_pde', False) else RESCALED
+        if (ckpt.get('model_config') or {}).get('pde_unscaled_only', False):
+            trained_in = 'one scale'      # the physics loss took no rescaled sample
     if isinstance(ckpt, dict) and ckpt.get('border_aware_pde', False):
         notes.append('trained with --border-aware-pde: the loss optimum shown is that of the '
                      'loss without the option')

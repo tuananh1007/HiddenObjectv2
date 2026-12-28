@@ -27,8 +27,9 @@ Splits: <data-dir>/train.txt, val.txt (optional) and test.txt.
   training or test file is refused.
 
 Image size: training uses random crops of --img-h x --img-w, taken after rescaling
-  the image by 0.75, 1 or 1.25. Validation and test resize the whole image to
-  --img-h x --img-w; the log says so when the images have another size.
+  the image by 0.75, 1 or 1.25 (Stage 1 with --border-aware-pde: without rescaling).
+  Validation and test resize the whole image to --img-h x --img-w; the log says so
+  when the images have another size.
   --count-follows-crop multiply the object count of a training sample by the share
                        of the object pixels that its crop shows (mirrored objects
                        in the filled-up border of a small image count too).
@@ -41,18 +42,35 @@ Image size: training uses random crops of --img-h x --img-w, taken after rescali
 Physics loss next to objects:
   --border-aware-pde   in the background beside a hot object the two terms of the
                        equation nearly cancel, and the plain residual settles on
-                       alpha near 0 with a low k there. With this option k is
-                       trained on the residual that the best alpha would leave,
-                       and is held level between thermal edges
-                       (PDEResidualLoss(decoupled=True, k_edge_weight=30)), in
-                       both stages. It needs --num-frames 4 or more and cannot
-                       be combined with --ablate-alpha or --ablate-k. The
-                       weight was chosen on heat-pulse scenes, whose objects
-                       are tens of degrees warmer than the background; with a
-                       contrast of a few degrees it can pull k towards one
-                       value over the image. The pde= value in the log then
-                       includes that term, so it is not comparable with a run
-                       without the option.
+                       alpha near 0 with a low k there. With this option
+                       - k is trained on the residual that the best alpha would
+                         leave, and is held level between thermal edges
+                         (PDEResidualLoss(decoupled=True, k_edge_weight=30));
+                       - the physics loss takes only samples that training did
+                         not rescale, because resizing blends object and
+                         background at their border, and a pixel that mixes the
+                         two does not obey the equation with the parameters of
+                         the background. Stage 1 does not rescale: it takes
+                         crops of the stored image, and images of the crop size
+                         vary only by mirroring. Stage 2 leaves the rescaled
+                         samples of a batch out of the physics term, not out of
+                         the other losses. About one sample in three is not
+                         rescaled, so about 56% of its steps have a physics term
+                         at batch size 2 (33% at 1, 80% at 4), as the mean over
+                         those samples. Frames that were resized when the
+                         dataset was prepared, or that are stored at another
+                         size than the RGB image, keep their blended borders.
+                       It needs --num-frames 4 or more and cannot be combined
+                       with --ablate-alpha or --ablate-k; --scale-aware-pde
+                       changes nothing together with it. The weight was chosen
+                       on heat-pulse scenes, whose objects are tens of degrees
+                       warmer than the background; with a contrast of a few
+                       degrees it can pull k towards one value over the image.
+                       In the log, pde= then includes the added term. In Stage 2
+                       it is the mean over the batches that had a sample for
+                       the physics term (nan if none had), while total= counts
+                       the term as 0 in the other batches; neither is comparable
+                       with a run without the option.
 
 Time:
   --thermal-dt S       seconds between frames (default 0.1) for samples without a
@@ -105,7 +123,9 @@ Checkpoint contents (all files):
                  there: look at that file.
   count_follows_crop, scale_aware_pde, border_aware_pde  whether these options
                  were given (absent from files written before they existed: not
-                 given)
+                 given). A file with border_aware_pde whose model_config has no
+                 pde_unscaled_only comes from the first version of that option,
+                 whose physics loss also took rescaled samples
   best.pth adds  miou, object_iou  (on the split that selected it)
   s1_epoch_*.pth and s2_epoch_*.pth add  stage, opt_state
   s2_epoch_*.pth adds  best_miou, best_epoch
@@ -339,6 +359,7 @@ class SyntheticModel(nn.Module):
         pde_decoupled: bool = False,   # PDEResidualLoss(decoupled=...)
         pde_k_edge_w: float = 0.0,     # PDEResidualLoss(k_edge_weight=...)
         pde_k_edge_scale: float = 2.0, # PDEResidualLoss(k_edge_scale=...)
+        pde_unscaled_only: bool = False,   # PDE loss only on samples that training did not rescale
         backbone_type: str = 'stub',  # 'stub' | 'vmamba_tiny' | 'vmamba_small'
         temporal_pcaf: bool = False,  # enable temporal decay trajectory attention
         w_contrast: float = 0.0,      # weight for SimCLR contrastive loss
@@ -424,6 +445,7 @@ class SyntheticModel(nn.Module):
             k_edge_weight=pde_k_edge_w,
             k_edge_scale=pde_k_edge_scale,
         )
+        self.pde_unscaled_only = pde_unscaled_only
         self.seg_criterion   = nn.CrossEntropyLoss(ignore_index=255)
         self.count_criterion = nn.L1Loss()
         # Contrastive loss (disabled when w_contrast=0)
@@ -460,9 +482,36 @@ class SyntheticModel(nn.Module):
         times: [B, T] frame times in seconds; None means thermal_dt apart.
         pixel_size: [B, 2] source pixels per pixel in y and x; None means 1."""
         alpha_map, k_map, _ = self.physics_encoder(thermal_seq, rgb, times=times)
-        pde_loss, pde_dict = self.pde_loss(thermal_seq, alpha_map, k_map, T_amb, times=times,
-                                           pixel_size=pixel_size)
+        pde_loss, pde_dict, _ = self._physics_loss(thermal_seq, alpha_map, k_map, T_amb, times,
+                                                   pixel_size)
         return pde_loss, pde_dict
+
+    def _physics_loss(self, thermal_seq, alpha_map, k_map, T_amb, times, pixel_size):
+        """(PDE loss, its entries, whether any sample took part).
+
+        With pde_unscaled_only, only the samples that training did not rescale
+        (pixel_size 1) take part: resizing blends object and background at their border,
+        and a pixel that mixes the two does not obey the heat equation with the
+        parameters of the background. Without such a sample the loss is a zero that
+        still backpropagates, with zeros as entries. pixel_size None is taken to mean
+        that no sample was rescaled."""
+        if self.pde_unscaled_only and pixel_size is not None:
+            keep = (pixel_size == 1).all(dim=1)
+            if not bool(keep.any()):
+                entries = dict.fromkeys(('pde', 'smooth', 'range', 'total'), 0.0)
+                if self.pde_loss.k_edge_weight > 0:
+                    entries['k_edge'] = 0.0
+                return alpha_map.sum() * 0, entries, False
+            if not bool(keep.all()):
+                thermal_seq, alpha_map, k_map = thermal_seq[keep], alpha_map[keep], k_map[keep]
+                if T_amb is not None and T_amb.dim() > 0 and T_amb.shape[0] == keep.shape[0]:
+                    T_amb = T_amb[keep]
+                if times is not None and times.dim() == 2 and times.shape[0] == keep.shape[0]:
+                    times = times[keep]
+            pixel_size = None
+        loss, entries = self.pde_loss(thermal_seq, alpha_map, k_map, T_amb, times=times,
+                                      pixel_size=pixel_size)
+        return loss, entries, True
 
     def forward(self, rgb, thermal_seq, label=None, count_gt=None, T_amb=None,
                 thermal_seq2=None, times=None, times2=None, rgb2=None, pixel_size=None):
@@ -504,8 +553,8 @@ class SyntheticModel(nn.Module):
             return seg_out
 
         seg_loss    = self.seg_criterion(seg_out, label.long())
-        pde_loss, _ = self.pde_loss(thermal_seq, alpha_map, k_map, T_amb, times=times,
-                                    pixel_size=pixel_size)
+        pde_loss, _, pde_used = self._physics_loss(thermal_seq, alpha_map, k_map, T_amb, times,
+                                                   pixel_size)
         # A count of -1 means "not annotated": train the count heads on the others.
         has_count = None if count_gt is None else (count_gt.view(-1) >= 0)
         if has_count is not None and bool(has_count.any()):
@@ -561,6 +610,7 @@ class SyntheticModel(nn.Module):
             'seg': seg_loss, 'pde': pde_loss,
             'count': count_loss, 'count_early': count_early_loss,
             'contrast': contrast_loss,
+            'pde_used': pde_used,    # False: no sample of the batch took part in the PDE loss
         }
 
     def freeze_backbone(self):
@@ -639,6 +689,7 @@ _CONFIG_EXTRAS = ('data', 'num_frames')
 _RUNTIME_KEYS = (
     'img_size', 'num_temporal_frames', 'num_frames', 'data', 'thermal_dt', 'thermal_dx',
     'pde_smooth_w', 'pde_range_w', 'pde_decoupled', 'pde_k_edge_w', 'pde_k_edge_scale',
+    'pde_unscaled_only',
     'w_pde', 'w_contrast', 'contrastive_temp',
     'use_moco', 'moco_queue_size', 'moco_momentum', 'moco_proj_dim',
 )
@@ -951,7 +1002,7 @@ def train_stage1(model, loader, optimizer, device, epoch, num_epochs, log):
         T_amb     = T_amb.view(-1, 1, 1, 1)                            # [B,1,1,1]
 
         times     = batch['times'].to(device, non_blocking=True)       # [B,T]
-        pixel_size = batch.get('pixel_size')                           # with --scale-aware-pde
+        pixel_size = batch.get('pixel_size')       # with --scale-aware-pde or --border-aware-pde
         if pixel_size is not None:
             pixel_size = pixel_size.to(device, non_blocking=True)      # [B,2]
 
@@ -981,7 +1032,7 @@ def train_stage2(model, loader, optimizer, device, epoch, num_epochs, log, scale
     model.unfreeze_backbone()
 
     total_loss = total_seg = total_pde = total_cnt = total_cnt_early = total_contrast = 0.0
-    n_iters = 0
+    n_iters = n_pde = 0
     t0 = time.perf_counter()
 
     use_contrast = model.w_contrast > 0
@@ -995,7 +1046,7 @@ def train_stage2(model, loader, optimizer, device, epoch, num_epochs, log, scale
         count_gt = batch.get('count_gt')
         if count_gt is not None:
             count_gt = count_gt.to(device, non_blocking=True)
-        pixel_size = batch.get('pixel_size')                    # with --scale-aware-pde
+        pixel_size = batch.get('pixel_size')       # with --scale-aware-pde or --border-aware-pde
         if pixel_size is not None:
             pixel_size = pixel_size.to(device, non_blocking=True)
 
@@ -1029,13 +1080,17 @@ def train_stage2(model, loader, optimizer, device, epoch, num_epochs, log, scale
 
         total_loss      += loss.item()
         total_seg       += losses['seg'].item()
-        total_pde       += losses['pde'].item()
+        if losses['pde_used']:
+            total_pde   += losses['pde'].item()
+            n_pde       += 1
         total_cnt       += losses['count'].item()
         total_cnt_early += losses['count_early'].item()
         total_contrast  += losses['contrast'].item()
         n_iters         += 1
 
     n = max(n_iters, 1)
+    # Mean over the batches in which the PDE loss had a sample; nan if there was none
+    avg_pde = total_pde / n_pde if n_pde else float('nan')
     elapsed = time.perf_counter() - t0
     gamma_val = model.count_guided_attn.gamma.item()
     contrast_str = f'  contrast={total_contrast/n:.4f}' if use_contrast else ''
@@ -1043,14 +1098,14 @@ def train_stage2(model, loader, optimizer, device, epoch, num_epochs, log, scale
         f'[S2] Epoch {epoch:3d}/{num_epochs}  '
         f'total={total_loss/n:.4f}  '
         f'seg={total_seg/n:.4f}  '
-        f'pde={total_pde/n:.4f}  '
+        f'pde={avg_pde:.4f}  '
         f'cnt={total_cnt/n:.4f}  '
         f'cnt_early={total_cnt_early/n:.4f}'
         f'{contrast_str}  '
         f'γ={gamma_val:.4f}  '
         f't={elapsed:.1f}s'
     )
-    return total_loss / n, total_seg / n, total_pde / n
+    return total_loss / n, total_seg / n, avg_pde
 
 
 @torch.no_grad()
@@ -1227,8 +1282,11 @@ def main():
                              'the residual that the best alpha would leave, and is held level '
                              f'between thermal edges (weight {BORDER_AWARE_K_EDGE_W:g}, chosen '
                              'for heat-pulse scenes; it can flatten k where objects are only a '
-                             'few degrees warmer). Needs --num-frames 4 or more; not with '
-                             '--ablate-alpha or --ablate-k (default: the plain residual)')
+                             'few degrees warmer); the physics loss takes only samples that '
+                             'training does not rescale, so Stage 1 does not rescale and Stage 2 '
+                             'leaves rescaled samples out of this loss. Needs --num-frames 4 or '
+                             'more; not with --ablate-alpha or --ablate-k (default: the plain '
+                             'residual)')
     parser.add_argument('--w-pde',        type=float, default=0.1,
                         help='Weight of the PDE residual loss in Stage 2 (default: 0.1)')
     parser.add_argument('--thermal-dt',   type=float, default=0.1,
@@ -1353,12 +1411,21 @@ def main():
     )
     val_pre = ThermalSequenceValPre(mean=mean, std=std)
 
-    train_dataset = ThermalSequenceDataset(
-        setting=setting, split_name='train',
-        preprocess=train_pre, num_frames=args.num_frames,
-        frame_interval=args.thermal_dt, time_mode=args.time_mode,
-        count_follows_crop=args.count_follows_crop, return_pixel_size=args.scale_aware_pde,
-    )
+    def _train_dataset(preprocess):
+        return ThermalSequenceDataset(
+            setting=setting, split_name='train',
+            preprocess=preprocess, num_frames=args.num_frames,
+            frame_interval=args.thermal_dt, time_mode=args.time_mode,
+            count_follows_crop=args.count_follows_crop,
+            return_pixel_size=args.scale_aware_pde or args.border_aware_pde,
+        )
+
+    train_dataset = _train_dataset(train_pre)
+    # With --border-aware-pde the physics loss takes only samples that were not rescaled,
+    # so Stage 1, which has no other loss, does not rescale.
+    stage1_dataset = train_dataset if not args.border_aware_pde else _train_dataset(
+        ThermalSequenceTrainPre(crop_h=args.img_h, crop_w=args.img_w, mean=mean, std=std,
+                                scale_range=[1.0]))
 
     def _eval_dataset(source):
         return ThermalSequenceDataset(
@@ -1379,7 +1446,7 @@ def main():
     s2_bs = args.stage2_batch_size if args.stage2_batch_size is not None else args.batch_size
 
     train_loader = DataLoader(
-        train_dataset,
+        stage1_dataset,
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.num_workers,
@@ -1420,7 +1487,9 @@ def main():
                      f'training crops images at their own scale (times 0.75 to 1.25), validation and '
                      f'test resize the whole image to {args.img_h}x{args.img_w}, which changes the size '
                      f'of objects by a factor of {args.img_h / im_h:.3g} in height and '
-                     f'{args.img_w / im_w:.3g} in width.')
+                     f'{args.img_w / im_w:.3g} in width.'
+                     + (' Stage 1 does not rescale (--border-aware-pde).'
+                        if args.border_aware_pde else ''))
     log.info(f'  Batch size:   {args.batch_size} (S1) / {s2_bs} (S2)  '
              f'Iters/epoch: {len(train_loader)}')
     log.info(f'  Stage 1:      {args.stage1_epochs} epochs  (PDE pretraining)')
@@ -1436,11 +1505,16 @@ def main():
         log.info(f'  [CONTROL]     time_mode={args.time_mode} on all splits')
     if args.count_follows_crop:
         log.info('  Count target: scaled by the share of the object pixels in the training crop')
-    if args.scale_aware_pde:
+    if args.scale_aware_pde and not args.border_aware_pde:
         log.info('  Physics loss: pixel size follows the training scale (alpha in source pixels^2/s)')
     if args.border_aware_pde:
         log.info(f'  Physics loss: k trained on the residual left by the best alpha, and held level '
-                 f'between thermal edges (weight {BORDER_AWARE_K_EDGE_W:g})')
+                 f'between thermal edges (weight {BORDER_AWARE_K_EDGE_W:g}); only on samples that '
+                 f'training does not rescale: Stage 1 does not rescale, Stage 2 leaves the '
+                 f'rescaled samples out of this loss')
+        if args.scale_aware_pde:
+            log.info('                --scale-aware-pde changes nothing then: every sample of '
+                     'the physics loss has a pixel size of 1')
     if args.fix_gamma0:
         log.info('  [CONTROL]     gate scalar gamma fixed at 0')
     if args.w_contrast > 0:
@@ -1498,6 +1572,7 @@ def main():
         w_pde=args.w_pde,
         pde_decoupled=args.border_aware_pde,
         pde_k_edge_w=BORDER_AWARE_K_EDGE_W if args.border_aware_pde else 0.0,
+        pde_unscaled_only=args.border_aware_pde,
         pretrained_backbone=not args.random_backbone,
         legacy_head_init=args.legacy_head_init,
     ).to(device)
@@ -1526,7 +1601,13 @@ def main():
         # A pretraining checkpoint holds only physics_encoder.* tensors; the other
         # modules keep their initialisation.
         _load_pretrained(model, ckpt, log, args.allow_partial_pretrain)
-        if bool(ckpt.get('scale_aware_pde', False)) != args.scale_aware_pde:
+        # With pde_unscaled_only the physics loss saw a pixel size of 1 only, so alpha is in
+        # source pixels whether or not --scale-aware-pde was given
+        ckpt_unscaled = bool((ckpt.get('model_config') or {}).get('pde_unscaled_only', False))
+        ckpt_scale_aware = bool(ckpt.get('scale_aware_pde', False))
+        if (ckpt_scale_aware != args.scale_aware_pde
+                and (ckpt_scale_aware or ckpt_unscaled)
+                != (args.scale_aware_pde or args.border_aware_pde)):
             with_, without = (('this run', 'the checkpoint') if args.scale_aware_pde else
                               ('the checkpoint', 'this run'))
             log.info(f'    WARNING: {with_} uses --scale-aware-pde and {without} does not: alpha is '
@@ -1537,6 +1618,9 @@ def main():
                               ('the checkpoint', 'this run'))
             log.info(f'    WARNING: {with_} uses --border-aware-pde and {without} does not: the '
                      f'two physics losses ask for different maps next to objects.')
+        elif args.border_aware_pde and not ckpt_unscaled:
+            log.info('    WARNING: the checkpoint comes from a version of --border-aware-pde whose '
+                     'physics loss also took rescaled samples; this run leaves them out.')
         log.info('    Weights loaded.\n')
     elif skip_stage1:
         log.info('--- Skipping Stage 1: --ablate-alpha and --ablate-k hold both maps constant, '
@@ -1631,10 +1715,11 @@ def main():
         if tb:
             tb.add_scalar('stage2/total_loss',    avg_total, global_epoch)
             tb.add_scalar('stage2/seg_loss',      avg_seg,   global_epoch)
-            tb.add_scalar('stage2/pde_loss',      avg_pde,   global_epoch)
+            if avg_pde == avg_pde:     # nan: no batch of the epoch had a PDE loss
+                tb.add_scalar('stage2/pde_loss',  avg_pde,   global_epoch)
             tb.add_scalar('stage2/cg_gamma',
                           model.count_guided_attn.gamma.item(), global_epoch)
-            if args.w_contrast > 0:
+            if args.w_contrast > 0 and avg_pde == avg_pde:
                 tb.add_scalar('stage2/contrast_loss', avg_total - avg_seg - avg_pde,
                               global_epoch)  # approximate; logged separately
 

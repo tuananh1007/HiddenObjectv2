@@ -1,6 +1,7 @@
 """The options of the physics loss for the background next to hot objects: decoupled and
 k_edge_weight of PDEResidualLoss, and --border-aware-pde of tools/train_synthetic.py."""
 
+import logging
 import math
 
 import pytest
@@ -334,3 +335,276 @@ def test_stage2_only_warns_about_another_physics_loss(run_main, capsys, heat_pul
     with_, without = ('this run', 'the checkpoint') if option else ('the checkpoint', 'this run')
     warning = f'WARNING: {with_} uses --border-aware-pde and {without} does not'
     assert (warning in out) == ('uses --border-aware-pde' in out) == (bool(stored) != option)
+    # A file of the first version of the option: its physics loss also took rescaled samples
+    assert ('whose physics loss also took rescaled samples' in out) == (bool(stored) and option)
+
+
+@pytest.mark.parametrize('stored_scale_aware', [False, True])
+def test_stage2_only_between_two_runs_without_rescaled_samples(run_main, capsys, heat_pulse_dir,
+                                                               tmp_path, stored_scale_aware):
+    """Neither warning: the physics loss of both runs saw a pixel size of 1 only."""
+    torch.manual_seed(0)
+    model = SyntheticModel(img_size=(32, 48), pde_unscaled_only=True)
+    torch.save({'model_state': model.state_dict(), 'model_config': model.model_config,
+                'border_aware_pde': True, 'scale_aware_pde': stored_scale_aware},
+               tmp_path / 's1.pth')
+    run_main(train_synthetic, '--data-dir', heat_pulse_dir, *SMALL, '--stage2-only',
+             tmp_path / 's1.pth', '--stage2-epochs', 0, '--log-dir', tmp_path / 'run',
+             '--border-aware-pde')
+    out = capsys.readouterr().out
+    loading = out.split('Skipping Stage 1')[1].split('Weights loaded')[0]
+    assert 'physics_encoder:' in loading and 'WARNING' not in loading
+
+
+@pytest.mark.parametrize('unscaled, stored, options, differs', [
+    (True, False, ['--scale-aware-pde'], False),             # source pixels in both
+    (True, True, [], True),                                  # rescaled pixels in this run
+    (False, True, ['--border-aware-pde'], False),            # source pixels in both
+    (False, False, ['--scale-aware-pde'], True)])            # rescaled pixels in the checkpoint
+def test_stage2_only_warns_about_units_only_if_they_differ(run_main, capsys, heat_pulse_dir,
+                                                           tmp_path, unscaled, stored, options,
+                                                           differs):
+    torch.manual_seed(0)
+    model = SyntheticModel(img_size=(32, 48), pde_unscaled_only=unscaled)
+    torch.save({'model_state': model.state_dict(), 'model_config': model.model_config,
+                'border_aware_pde': unscaled, 'scale_aware_pde': stored}, tmp_path / 's1.pth')
+    run_main(train_synthetic, '--data-dir', heat_pulse_dir, *SMALL, '--stage2-only',
+             tmp_path / 's1.pth', '--stage2-epochs', 0, '--log-dir', tmp_path / 'run', *options)
+    assert ('in source pixels^2/s in the one' in capsys.readouterr().out) == differs
+
+
+# ---------------------------------------------------------------------------
+# pde_unscaled_only
+# ---------------------------------------------------------------------------
+
+# Only samples 1 and 3 were not rescaled; the last one has a pixel size of 1 in y only
+SCALES = torch.tensor([[1.25, 1.25], [1.0, 1.0], [0.8, 0.8], [1.0, 1.0], [1.0, 0.8]])
+KEPT = [1, 3]
+
+
+def _small_model(**kwargs):
+    """A small model in eval mode, where the maps of a sample do not depend on the others."""
+    torch.manual_seed(0)
+    return SyntheticModel(physics_hidden_dim=8, physics_out_dim=16, img_size=(32, 48),
+                          **kwargs).eval()
+
+
+def _border_aware_model(**kwargs):
+    return _small_model(pde_decoupled=True, pde_k_edge_w=BORDER_AWARE_K_EDGE_W,
+                        pde_unscaled_only=True, **kwargs)
+
+
+def _batch(n=len(SCALES), h=32, w=48):
+    """rgb, frames, ambient temperatures and times; the last two differ between samples."""
+    gen = torch.Generator().manual_seed(1)
+    ambient = 20.0 + torch.arange(n).view(-1, 1, 1, 1)
+    seq = ambient + 2 + 3 * torch.rand(n, 4, h, w, generator=gen)
+    times = torch.cumsum(0.1 + 0.2 * torch.rand(n, 4, generator=gen), dim=1)
+    return torch.rand(n, 3, h, w, generator=gen), seq, ambient, times
+
+
+def _encoder_gradient(model, loss):
+    """Gradient of every weight of the physics encoder, None replaced by zeros."""
+    model.zero_grad(set_to_none=True)
+    loss.backward()
+    return [torch.zeros_like(p) if p.grad is None else p.grad.clone()
+            for p in model.physics_encoder.parameters()]
+
+
+def _assert_same_gradient(got, expected):
+    largest = max(g.abs().max() for g in expected)
+    assert largest > 0
+    assert all((x - y).abs().max() < 1e-4 * largest for x, y in zip(got, expected))
+
+
+@pytest.mark.parametrize('shared', [False, True], ids=['per_sample', 'shared'])
+def test_rescaled_samples_take_no_part_in_the_physics_loss(shared):
+    model = _border_aware_model()
+    _, seq, ambient, times = _batch(h=H, w=W)
+    kept_ambient, kept_times = ambient[KEPT], times[KEPT]
+    if shared:                                               # one value for the whole batch
+        ambient = kept_ambient = torch.tensor(20.0)
+        times = kept_times = times[0]
+    maps = 0.1 + torch.rand(2, len(SCALES), 1, H, W)
+
+    def run(alpha, k, *args):
+        alpha, k = (m.clone().requires_grad_() for m in (alpha, k))
+        loss, entries, used = model._physics_loss(args[0], alpha, k, *args[1:])
+        loss.backward()
+        return loss.detach(), entries, used, alpha.grad, k.grad
+
+    loss, entries, used, *grads = run(*maps, seq, ambient, times, SCALES)
+    expected = run(*maps[:, KEPT], seq[KEPT], kept_ambient, kept_times, None)
+    assert used is True and expected[2] is True
+    assert loss > 0 and torch.equal(loss, expected[0]) and entries == expected[1]
+    dropped = [i for i in range(len(SCALES)) if i not in KEPT]
+    for grad, grad_alone in zip(grads, expected[3:]):
+        assert torch.equal(grad[KEPT], grad_alone) and grad_alone.abs().max() > 0
+        assert (grad[dropped] == 0).all()
+
+
+def test_both_stages_leave_rescaled_samples_out_of_the_physics_loss():
+    model = _border_aware_model()
+    rgb, seq, ambient, times = _batch()
+    label = torch.zeros(len(seq), 32, 48, dtype=torch.long)
+
+    def stage1(rows, pixel_size):
+        return model.forward_physics_pretrain(rgb[rows], seq[rows], ambient[rows],
+                                              times=times[rows], pixel_size=pixel_size)[0]
+
+    def stage2(rows, pixel_size):
+        total, losses = model(rgb[rows], seq[rows], label=label[rows], T_amb=ambient[rows],
+                              times=times[rows], pixel_size=pixel_size)
+        assert losses['pde_used'] is True
+        assert total.item() == pytest.approx(
+            (losses['seg'] + model.w_pde * losses['pde']).item(), rel=1e-6)
+        return losses['pde']
+
+    everyone = slice(None)
+    alone, full = stage1(KEPT, None), stage1(everyone, None)
+    assert abs(full.item() - alone.item()) > 1e-3 * alone.item()     # the others would count
+    gradient = _encoder_gradient(model, alone)
+    for stage in (stage1, stage2):
+        loss = stage(everyone, SCALES)
+        assert loss.item() == pytest.approx(alone.item(), rel=1e-5)
+        _assert_same_gradient(_encoder_gradient(model, loss), gradient)
+        # Without pixel sizes every sample takes part
+        assert stage(everyone, None).item() == pytest.approx(full.item(), rel=1e-5)
+
+
+def test_a_batch_of_rescaled_samples_has_no_physics_loss():
+    model = _border_aware_model()
+    rows = [0, 2, 4]
+    rgb, seq, ambient, times = (x[rows] for x in _batch())
+    kwargs = dict(times=times, pixel_size=SCALES[rows])
+
+    loss, entries = model.forward_physics_pretrain(rgb, seq, ambient, **kwargs)
+    assert loss.item() == 0
+    assert entries == {'pde': 0.0, 'smooth': 0.0, 'range': 0.0, 'k_edge': 0.0, 'total': 0.0}
+    assert all((g == 0).all() for g in _encoder_gradient(model, loss))
+
+    label = torch.zeros(len(rows), 32, 48, dtype=torch.long)
+    total, losses = model(rgb, seq, label=label, T_amb=ambient, **kwargs)
+    assert losses['pde_used'] is False and losses['pde'].item() == 0
+    assert total.item() == losses['seg'].item() > 0
+    gradient = _encoder_gradient(model, total)               # the other losses still train
+    assert all(torch.isfinite(g).all() for g in gradient)
+    assert any((g != 0).any() for g in gradient)
+
+
+def test_without_the_setting_the_pixel_size_reaches_the_loss():
+    model = _small_model()
+    assert model.pde_unscaled_only is False
+    rgb, seq, ambient, times = _batch()
+    with torch.no_grad():
+        alpha, k, _ = model.physics_encoder(seq, rgb, times=times)
+        expected = model.pde_loss(seq, alpha, k, ambient, times=times, pixel_size=SCALES)[0]
+        results = [model.forward_physics_pretrain(rgb, seq, ambient, times=times, pixel_size=p)[0]
+                   for p in (SCALES, None, SCALES[[0, 2, 0, 2, 0]])]
+        label = torch.zeros(len(seq), 32, 48, dtype=torch.long)
+        losses = model(rgb, seq, label=label, T_amb=ambient, times=times, pixel_size=SCALES)[1]
+    assert results[0].item() == pytest.approx(expected.item(), rel=1e-6)
+    assert losses['pde'].item() == pytest.approx(expected.item(), rel=1e-6)
+    assert losses['pde_used'] is True
+    assert abs(results[1] - expected) > 1e-3 * expected
+    assert results[2] > 0                                    # also when no sample is at scale 1
+
+
+class _Stop(Exception):
+    """Raised in place of Stage 2."""
+
+
+@pytest.mark.parametrize('options', [(), ('--scale-aware-pde',), ('--border-aware-pde',),
+                                     ('--border-aware-pde', '--scale-aware-pde')],
+                         ids=['none', 'scale', 'border', 'both'])
+def test_only_stage1_stops_rescaling(monkeypatch, run_main, capsys, heat_pulse_dir, tmp_path,
+                                     options):
+    seen = []
+
+    def stage1(model, loader, optimizer, *args, **kwargs):
+        seen.append((model, loader))
+        optimizer.step()                                     # without gradients: no change
+        return 0.0
+
+    def stage2(model, loader, *args, **kwargs):
+        seen.append((model, loader))
+        raise _Stop
+
+    monkeypatch.setattr(train_synthetic, 'train_stage1', stage1)
+    monkeypatch.setattr(train_synthetic, 'train_stage2', stage2)
+    with pytest.raises(_Stop):
+        run_main(train_synthetic, '--data-dir', heat_pulse_dir, *SMALL, '--stage1-epochs', 1,
+                 '--stage2-epochs', 1, '--batch-size', 4, '--log-dir', tmp_path, *options)
+    border = '--border-aware-pde' in options
+    (model, loader1), (_, loader2) = seen
+    first, second = loader1.dataset, loader2.dataset
+    assert model.pde_unscaled_only is border
+    assert (first is second) == (not border)
+    assert first.preprocess.scale_range == ([1.0] if border else [0.75, 1.0, 1.25])
+    assert second.preprocess.scale_range == [0.75, 1.0, 1.25]
+
+    # Apart from the scale both stages read the same data in the same way
+    assert first.file_names == second.file_names
+    for name in ('crop_h', 'crop_w'):
+        assert getattr(first.preprocess, name) == getattr(second.preprocess, name)
+    for name in ('mean', 'std'):
+        assert (getattr(first.preprocess, name) == getattr(second.preprocess, name)).all()
+    batches = [next(iter(loader)) for loader in (loader1, loader2)]
+    assert all(('pixel_size' in batch) == bool(options) for batch in batches)
+    if border:
+        assert torch.equal(batches[0]['pixel_size'], torch.ones(4, 2))
+
+    out = capsys.readouterr().out
+    assert ('only on samples that training does not rescale: Stage 1 does not rescale, Stage 2 '
+            'leaves the rescaled samples out of this loss' in out) == border
+    assert ('--scale-aware-pde changes nothing then' in out) == (len(options) == 2)
+
+    ckpt = torch.load(str(tmp_path / 'ckpt' / 's1_epoch_001.pth'), map_location='cpu')
+    assert ckpt['model_config']['pde_unscaled_only'] is border
+
+
+@pytest.mark.parametrize('rows, counted', [([[1, 0], [0, 2], [1, 3]], [True, False, True]),
+                                           ([[0, 2], [2, 4]], [False, False])],
+                         ids=['some', 'none'])
+def test_stage2_averages_the_physics_loss_over_the_batches_that_had_one(caplog, rows, counted):
+    model = _border_aware_model()
+    rgb, seq, ambient, times = _batch()
+    loader = [{'data': rgb[r], 'thermal_seq': seq[r], 'T_amb': ambient[r].flatten(),
+               'times': times[r], 'pixel_size': SCALES[r],
+               'label': torch.zeros(len(r), 32, 48, dtype=torch.long)} for r in rows]
+    results, forward = [], model.forward
+
+    def spy(*args, **kwargs):
+        total, losses = forward(*args, **kwargs)
+        results.append((total.item(), losses['seg'].item(), losses['pde'].item(),
+                        losses['pde_used']))
+        return total, losses
+
+    model.forward = spy
+    optimizer = torch.optim.SGD(model.parameters(), lr=1e-4)
+    with caplog.at_level(logging.INFO, logger='stage2_average'):
+        averages = train_synthetic.train_stage2(model, loader, optimizer, torch.device('cpu'), 1, 1,
+                                                logging.getLogger('stage2_average'))
+    total, seg, pde, used = zip(*results)
+    assert list(used) == counted and [value > 0 for value in pde] == counted
+    assert averages[0] == pytest.approx(sum(total) / len(rows))       # over all batches
+    assert averages[1] == pytest.approx(sum(seg) / len(rows))
+    if any(counted):
+        assert averages[2] == pytest.approx(sum(pde) / sum(counted))
+    else:
+        assert math.isnan(averages[2])            # no batch had a sample: not a loss of zero
+    assert f'  pde={averages[2]:.4f}  ' in caplog.text
+
+
+def test_the_setting_is_stored_and_restored():
+    model = _small_model(pde_unscaled_only=True)
+    ckpt = {'model_state': model.state_dict(), 'model_config': dict(model.model_config)}
+    assert ckpt['model_config']['pde_unscaled_only'] is True
+    assert build_model_from_checkpoint(ckpt)[0].pde_unscaled_only is True
+    with pytest.warns(UserWarning, match='pde_unscaled_only: True -> False'):
+        rebuilt, _ = build_model_from_checkpoint(ckpt, pde_unscaled_only=False)
+    assert rebuilt.pde_unscaled_only is False
+
+    del ckpt['model_config']['pde_unscaled_only']           # a file from before the setting
+    rebuilt, config = build_model_from_checkpoint(ckpt)
+    assert rebuilt.pde_unscaled_only is False and config['pde_unscaled_only'] is False
