@@ -62,6 +62,10 @@ Physics loss next to objects:
                          those samples. Frames that were resized when the
                          dataset was prepared, or that are stored at another
                          size than the RGB image, keep their blended borders.
+                       Stage 1 then starts at six times --lr instead of twice:
+                       at the lower rate alpha beside the objects was still far
+                       too low when a Stage 1 of 240 steps ended. --stage1-lr
+                       sets another rate; lower it if the loss jumps.
                        It needs --num-frames 4 or more and cannot be combined
                        with --ablate-alpha or --ablate-k; --scale-aware-pde
                        changes nothing together with it. The weight was chosen
@@ -129,7 +133,11 @@ Checkpoint contents (all files):
                  version of that option if its model_config has no
                  pde_unscaled_only (the physics loss also took rescaled samples)
                  or has pde_decoupled True (k was decoupled at every pixel,
-                 which raised alpha inside objects)
+                 which raised alpha inside objects), or if it has no stage1_lr
+                 (Stage 1 started at twice --lr)
+  stage1_lr      learning rate at the start of Stage 1; None if the run had no
+                 Stage 1 (absent from files written before the entry existed:
+                 twice --lr)
   best.pth adds  miou, object_iou  (on the split that selected it)
   s1_epoch_*.pth and s2_epoch_*.pth add  stage, opt_state
   s2_epoch_*.pth adds  best_miou, best_epoch
@@ -340,6 +348,12 @@ _INIT_ONLY_ARGS = ('pretrained_backbone', 'legacy_head_init')
 # objects are tens of degrees warmer than the background; see PDEResidualLoss for
 # other contrasts.
 BORDER_AWARE_K_EDGE_W = 30.0
+
+# Learning rate of Stage 1 with --border-aware-pde, in units of --lr (2 without). alpha of
+# the background has to grow to ten times its value at the start and follows k of the zone
+# beside the objects, which is still far too low when a short Stage 1 at the lower rate
+# ends.
+BORDER_AWARE_STAGE1_LR = 6.0
 
 
 class SyntheticModel(nn.Module):
@@ -1223,6 +1237,10 @@ def main():
     parser.add_argument('--img-h',          type=int, default=120)
     parser.add_argument('--img-w',          type=int, default=160)
     parser.add_argument('--lr',             type=float, default=3e-4)
+    parser.add_argument('--stage1-lr',      type=float, default=None,
+                        help='Learning rate at the start of Stage 1, which falls to a twentieth of '
+                             'it along a cosine (default: twice --lr, with --border-aware-pde '
+                             f'{BORDER_AWARE_STAGE1_LR:g} times --lr)')
     parser.add_argument('--weight-decay',   type=float, default=1e-2)
     parser.add_argument('--num-workers',    type=int, default=2)
     parser.add_argument('--tta',            action='store_true',
@@ -1289,7 +1307,9 @@ def main():
                              'heat-pulse scenes; it can flatten k where objects are only a few '
                              'degrees warmer); the physics loss takes only samples that '
                              'training does not rescale, so Stage 1 does not rescale and Stage 2 '
-                             'leaves rescaled samples out of this loss. Needs --num-frames 4 or '
+                             'leaves rescaled samples out of this loss. Stage 1 starts at '
+                             f'{BORDER_AWARE_STAGE1_LR:g} times --lr unless --stage1-lr is given. '
+                             'Needs --num-frames 4 or '
                              'more; not with --ablate-alpha or --ablate-k (default: the plain '
                              'residual)')
     parser.add_argument('--w-pde',        type=float, default=0.1,
@@ -1315,6 +1335,10 @@ def main():
                      '--thermal-encoder features does not produce')
     if not args.thermal_dt > 0:
         parser.error('--thermal-dt must be positive')
+    if args.stage1_lr is None:
+        args.stage1_lr = args.lr * (BORDER_AWARE_STAGE1_LR if args.border_aware_pde else 2)
+    elif not args.stage1_lr > 0:
+        parser.error('--stage1-lr must be positive')
     if args.border_aware_pde and args.num_frames < 4:
         parser.error('--border-aware-pde needs --num-frames 4 or more: one alpha fits a single '
                      'interior frame, and k would not be trained')
@@ -1497,7 +1521,9 @@ def main():
                         if args.border_aware_pde else ''))
     log.info(f'  Batch size:   {args.batch_size} (S1) / {s2_bs} (S2)  '
              f'Iters/epoch: {len(train_loader)}')
-    log.info(f'  Stage 1:      {args.stage1_epochs} epochs  (PDE pretraining)')
+    log.info('  Stage 1:      ' + (
+        'none' if args.stage2_only or skip_stage1 else
+        f'{args.stage1_epochs} epochs  (PDE pretraining, learning rate {args.stage1_lr:g})'))
     log.info(f'  Stage 2:      {args.stage2_epochs} epochs  (joint fine-tuning)')
     log.info(f'  CG-Attn:      enabled  (γ=0 init, w_count_early=0.05)')
     log.info(f'  Thermal:      encoder={args.thermal_encoder}  dt={args.thermal_dt}s (without Times/)  '
@@ -1591,6 +1617,8 @@ def main():
         'count_follows_crop': args.count_follows_crop,
         'scale_aware_pde':  args.scale_aware_pde,
         'border_aware_pde': args.border_aware_pde,
+        # None: this run had no Stage 1
+        'stage1_lr': None if args.stage2_only or skip_stage1 else args.stage1_lr,
     }
     log.info(f'  Model built in {time.time()-_t0:.1f}s')
 
@@ -1640,11 +1668,11 @@ def main():
         log.info('--- Stage 1: Physics Pre-Training ---')
         opt_s1 = torch.optim.AdamW(
             model.physics_encoder.parameters(),
-            lr=args.lr * 2,
+            lr=args.stage1_lr,
             weight_decay=args.weight_decay,
         )
         sched_s1 = torch.optim.lr_scheduler.CosineAnnealingLR(
-            opt_s1, T_max=args.stage1_epochs, eta_min=args.lr * 0.1
+            opt_s1, T_max=args.stage1_epochs, eta_min=args.stage1_lr / 20
         )
 
         for epoch in range(1, args.stage1_epochs + 1):

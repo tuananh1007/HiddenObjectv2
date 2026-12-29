@@ -633,6 +633,52 @@ def test_only_stage1_stops_rescaling(monkeypatch, run_main, capsys, heat_pulse_d
     assert ckpt['model_config']['pde_unscaled_only'] is border
 
 
+@pytest.mark.parametrize('options, start', [
+    ([], 6e-4), (['--lr', 1e-4], 2e-4),                      # twice --lr
+    (['--border-aware-pde'], 1.8e-3), (['--border-aware-pde', '--lr', 1e-4], 6e-4),
+    (['--stage1-lr', 5e-4], 5e-4), (['--border-aware-pde', '--stage1-lr', 5e-4], 5e-4)])
+def test_learning_rate_of_stage1(monkeypatch, run_main, capsys, heat_pulse_dir, tmp_path,
+                                 options, start):
+    rates = []
+
+    def stage1(model, loader, optimizer, *args, **kwargs):
+        rates.append([group['lr'] for group in optimizer.param_groups])
+        optimizer.step()                                     # without gradients: no change
+        return 0.0
+
+    monkeypatch.setattr(train_synthetic, 'train_stage1', stage1)
+    run_main(train_synthetic, '--data-dir', heat_pulse_dir, *SMALL, '--stage1-epochs', 4,
+             '--stage1-only', '--log-dir', tmp_path, *options)
+    end = start / 20
+    expected = [end + (start - end) * (1 + math.cos(math.pi * epoch / 4)) / 2 for epoch in range(4)]
+    assert [len(rate) for rate in rates] == [1] * 4
+    assert [rate[0] for rate in rates] == pytest.approx(expected, rel=1e-6)
+    assert f'(PDE pretraining, learning rate {start:g})' in capsys.readouterr().out
+    ckpt = torch.load(str(tmp_path / 'ckpt' / 's1_epoch_004.pth'), map_location='cpu')
+    assert ckpt['stage1_lr'] == pytest.approx(start)
+
+
+def test_a_run_without_stage1_records_no_learning_rate_for_it(run_main, capsys, heat_pulse_dir,
+                                                              tmp_path):
+    torch.manual_seed(0)
+    model = SyntheticModel(img_size=(32, 48))
+    torch.save({'model_state': model.state_dict(), 'model_config': model.model_config},
+               tmp_path / 's1.pth')
+    run_main(train_synthetic, '--data-dir', heat_pulse_dir, *SMALL, '--stage2-only',
+             tmp_path / 's1.pth', '--stage2-epochs', 1, '--batch-size', 4,
+             '--log-dir', tmp_path / 'run')
+    ckpt = torch.load(str(tmp_path / 'run' / 'ckpt' / 'best.pth'), map_location='cpu')
+    assert ckpt['stage1_lr'] is None
+    assert '  Stage 1:      none\n' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('bad', [0, -1e-3, 'nan'])
+def test_a_learning_rate_of_stage1_must_be_positive(run_main, capsys, tmp_path, bad):
+    with pytest.raises(SystemExit) as stop:
+        run_main(train_synthetic, '--data-dir', tmp_path, '--stage1-lr', bad)
+    assert stop.value.code == 2 and '--stage1-lr must be positive' in capsys.readouterr().err
+
+
 @pytest.mark.parametrize('rows, counted', [([[1, 0], [0, 2], [1, 3]], [True, False, True]),
                                            ([[0, 2], [2, 4]], [False, False])],
                          ids=['some', 'none'])
