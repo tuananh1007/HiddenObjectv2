@@ -28,6 +28,7 @@ Reference:
 """
 
 import math
+from typing import Union
 
 import torch
 import torch.nn as nn
@@ -101,7 +102,9 @@ class PDEResidualLoss(nn.Module):
         smoothness_weight: Weight for spatial smoothness of alpha, k maps.
         range_weight:      Weight for physical-range regularization.
         decoupled:         Train k on the residual that the best alpha would leave
-                           (see below). Default False.
+                           (see below): 'heated' where diffusion works against the
+                           cooling (in a scene warmer than ambient: where it heats
+                           the pixel), True at every pixel. Default False.
         k_edge_weight:     Weight of the term that holds k level between thermal
                            edges (see below). Default 0: no such term.
         k_edge_scale:      Temperature step, in degrees, across which the weight of
@@ -114,14 +117,25 @@ class PDEResidualLoss(nn.Module):
     at alpha near 0 with a k that low or lower. The two options below are meant for
     that zone and are to be used together:
 
-    decoupled=True leaves the value of the loss and the gradient that alpha receives as
-    they are. k receives the gradient of the residual minimised over alpha >= 0 at each
-    pixel, so an alpha that is off balance does not push k down. Wherever the predicted
-    alpha equals that minimiser the gradient of k is the same as without the option.
-    The option assumes that alpha is trained: with an alpha that is held constant, k
-    would be fitted to an alpha that the model does not produce. It needs at least two
-    interior frames (T >= 4) that differ: one alpha fits a single frame, or several
-    identical ones, at most pixels, and k would receive no gradient there.
+    decoupled leaves the value of the loss and the gradient that alpha receives as they
+    are. At the pixels concerned k receives the gradient of the residual minimised over
+    alpha >= 0 at each pixel, so an alpha that is off balance does not push k down.
+    Wherever the predicted alpha equals that minimiser the gradient of k is the same as
+    without the option. The option assumes that alpha is trained: with an alpha that is
+    held constant, k would be fitted to an alpha that the model does not produce. It needs
+    at least two interior frames (T >= 4) that differ: one alpha fits a single frame, or
+    several identical ones, at most pixels, and k would receive no gradient there.
+
+    decoupled='heated' does this only where the sum of ∇²T · (T − T_amb) over the interior
+    frames is positive: there alpha·∇²T and k·(T − T_amb) work against each other. Inside
+    a hot object at its border both terms cool the pixel, and an alpha that is off balance
+    does not push k to zero. With decoupled=True alpha came out too high there. The likely
+    reason: where k is too high for a pixel the best alpha stops at 0 and the whole error
+    counts, where k is too low a larger alpha hides most of it, so a model that gives
+    objects of different k nearly the same value tends to a low one, and alpha makes up
+    for it. Where the temperature is level the sign is that of the noise, and about half of
+    the pixels are decoupled. An object that is warmer than ambient but cooler than its
+    surroundings, or that touches a hotter one, is decoupled at its rim.
 
     k_edge_weight > 0 adds k_edge_weight · (sum of w · |difference of k| over the pairs
     of horizontal and of vertical neighbours) / (number of pixels), with
@@ -143,7 +157,7 @@ class PDEResidualLoss(nn.Module):
         dx: float = 1.0,
         smoothness_weight: float = 0.01,
         range_weight: float = 0.001,
-        decoupled: bool = False,
+        decoupled: Union[bool, str] = False,
         k_edge_weight: float = 0.0,
         k_edge_scale: float = 2.0,
     ):
@@ -151,6 +165,9 @@ class PDEResidualLoss(nn.Module):
         if not (0 <= k_edge_weight < math.inf and 0 < k_edge_scale < math.inf):
             raise ValueError(f'k_edge_weight must be finite and >= 0 and k_edge_scale finite '
                              f'and > 0, got {k_edge_weight} and {k_edge_scale}')
+
+        if decoupled not in (False, True, 'heated'):
+            raise ValueError(f"decoupled must be False, True or 'heated', got {decoupled!r}")
 
         self.dt = dt
         self.dx = dx
@@ -385,16 +402,21 @@ class PDEResidualLoss(nn.Module):
         # Residual: ∂T/∂t − alpha·∇²T + k·(T − T_amb) = 0
         if self.decoupled:
             if T < 4:
-                raise ValueError(f'decoupled=True needs at least 4 frames, got {T}')
-            # alpha: the gradient of the plain residual, with k held
-            residual = dT_dt - alpha_exp * lap + k_exp.detach() * excess
+                raise ValueError(f'decoupled needs at least 4 frames, got {T}')
+            # The pixels at which k is decoupled [B, 1, H, W]
+            apart = ((lap * excess).sum(1, keepdim=True) > 0 if self.decoupled == 'heated'
+                     else torch.ones_like(lap[:, :1], dtype=torch.bool))
+            # alpha everywhere, and k at the other pixels: the gradient of the plain residual
+            k_plain  = torch.where(apart, k_exp.detach(), k_exp)
+            residual = dT_dt - alpha_exp * lap + k_plain * excess
             pde_loss = (residual ** 2).mean()
-            # k: the gradient of the residual that the best alpha >= 0 of each pixel leaves.
-            # Adding a term minus its own value changes the gradient and not the loss.
+            # k at these pixels: the gradient of the residual that the best alpha >= 0 of the
+            # pixel leaves. Adding a term minus its own value changes the gradient and not
+            # the loss.
             target   = dT_dt + k_exp * excess               # what alpha·∇²T has to explain
             best     = F.relu((lap * target).sum(1, keepdim=True)) / (
                 (lap ** 2).sum(1, keepdim=True) + torch.finfo(lap.dtype).tiny)
-            left     = ((target - best * lap) ** 2).mean()
+            left     = (apart * (target - best * lap) ** 2).mean()
             pde_loss = pde_loss + (left - left.detach())
         else:
             residual  = dT_dt - alpha_exp * lap + k_exp * excess

@@ -43,9 +43,11 @@ Physics loss next to objects:
   --border-aware-pde   in the background beside a hot object the two terms of the
                        equation nearly cancel, and the plain residual settles on
                        alpha near 0 with a low k there. With this option
-                       - k is trained on the residual that the best alpha would
-                         leave, and is held level between thermal edges
-                         (PDEResidualLoss(decoupled=True, k_edge_weight=30));
+                       - where diffusion heats a pixel, k is trained on the
+                         residual that the best alpha would leave, elsewhere on
+                         the plain residual; k is held level between thermal
+                         edges
+                         (PDEResidualLoss(decoupled='heated', k_edge_weight=30));
                        - the physics loss takes only samples that training did
                          not rescale, because resizing blends object and
                          background at their border, and a pixel that mixes the
@@ -123,9 +125,11 @@ Checkpoint contents (all files):
                  there: look at that file.
   count_follows_crop, scale_aware_pde, border_aware_pde  whether these options
                  were given (absent from files written before they existed: not
-                 given). A file with border_aware_pde whose model_config has no
-                 pde_unscaled_only comes from the first version of that option,
-                 whose physics loss also took rescaled samples
+                 given). A file with border_aware_pde comes from an earlier
+                 version of that option if its model_config has no
+                 pde_unscaled_only (the physics loss also took rescaled samples)
+                 or has pde_decoupled True (k was decoupled at every pixel,
+                 which raised alpha inside objects)
   best.pth adds  miou, object_iou  (on the split that selected it)
   s1_epoch_*.pth and s2_epoch_*.pth add  stage, opt_state
   s2_epoch_*.pth adds  best_miou, best_epoch
@@ -356,7 +360,7 @@ class SyntheticModel(nn.Module):
         thermal_dx: float = 1.0,
         pde_smooth_w: float = 0.01,
         pde_range_w: float = 0.001,
-        pde_decoupled: bool = False,   # PDEResidualLoss(decoupled=...)
+        pde_decoupled=False,           # PDEResidualLoss(decoupled=...): False, True or 'heated'
         pde_k_edge_w: float = 0.0,     # PDEResidualLoss(k_edge_weight=...)
         pde_k_edge_scale: float = 2.0, # PDEResidualLoss(k_edge_scale=...)
         pde_unscaled_only: bool = False,   # PDE loss only on samples that training did not rescale
@@ -1278,11 +1282,12 @@ def main():
                              'training image, so that alpha is in pixels^2/s of the stored image '
                              'at every scale (default: pixel size 1 at every scale)')
     parser.add_argument('--border-aware-pde', action='store_true',
-                        help='Physics loss for the background next to objects: k is trained on '
-                             'the residual that the best alpha would leave, and is held level '
-                             f'between thermal edges (weight {BORDER_AWARE_K_EDGE_W:g}, chosen '
-                             'for heat-pulse scenes; it can flatten k where objects are only a '
-                             'few degrees warmer); the physics loss takes only samples that '
+                        help='Physics loss for the background next to objects: where diffusion heats '
+                             'a pixel, k is trained on the residual that the best alpha would '
+                             'leave, elsewhere on the plain residual; k is held level between '
+                             f'thermal edges (weight {BORDER_AWARE_K_EDGE_W:g}, chosen for '
+                             'heat-pulse scenes; it can flatten k where objects are only a few '
+                             'degrees warmer); the physics loss takes only samples that '
                              'training does not rescale, so Stage 1 does not rescale and Stage 2 '
                              'leaves rescaled samples out of this loss. Needs --num-frames 4 or '
                              'more; not with --ablate-alpha or --ablate-k (default: the plain '
@@ -1508,8 +1513,9 @@ def main():
     if args.scale_aware_pde and not args.border_aware_pde:
         log.info('  Physics loss: pixel size follows the training scale (alpha in source pixels^2/s)')
     if args.border_aware_pde:
-        log.info(f'  Physics loss: k trained on the residual left by the best alpha, and held level '
-                 f'between thermal edges (weight {BORDER_AWARE_K_EDGE_W:g}); only on samples that '
+        log.info(f'  Physics loss: k trained on the residual left by the best alpha at the pixels '
+                 f'that diffusion heats, on the plain residual elsewhere, and held level between '
+                 f'thermal edges (weight {BORDER_AWARE_K_EDGE_W:g}); only on samples that '
                  f'training does not rescale: Stage 1 does not rescale, Stage 2 leaves the '
                  f'rescaled samples out of this loss')
         if args.scale_aware_pde:
@@ -1570,7 +1576,7 @@ def main():
         thermal_dt=args.thermal_dt,
         thermal_encoder=args.thermal_encoder,
         w_pde=args.w_pde,
-        pde_decoupled=args.border_aware_pde,
+        pde_decoupled='heated' if args.border_aware_pde else False,
         pde_k_edge_w=BORDER_AWARE_K_EDGE_W if args.border_aware_pde else 0.0,
         pde_unscaled_only=args.border_aware_pde,
         pretrained_backbone=not args.random_backbone,
@@ -1618,9 +1624,14 @@ def main():
                               ('the checkpoint', 'this run'))
             log.info(f'    WARNING: {with_} uses --border-aware-pde and {without} does not: the '
                      f'two physics losses ask for different maps next to objects.')
-        elif args.border_aware_pde and not ckpt_unscaled:
-            log.info('    WARNING: the checkpoint comes from a version of --border-aware-pde whose '
-                     'physics loss also took rescaled samples; this run leaves them out.')
+        elif args.border_aware_pde:
+            older = ([] if ckpt_unscaled else ['also took rescaled samples'])
+            if (ckpt.get('model_config') or {}).get('pde_decoupled') != 'heated':
+                older.append('decoupled k from alpha at every pixel')
+            if older:
+                log.info(f'    WARNING: the checkpoint comes from an earlier version of '
+                         f'--border-aware-pde, whose physics loss {" and ".join(older)}; this '
+                         f'run does not.')
         log.info('    Weights loaded.\n')
     elif skip_stage1:
         log.info('--- Skipping Stage 1: --ablate-alpha and --ablate-k hold both maps constant, '

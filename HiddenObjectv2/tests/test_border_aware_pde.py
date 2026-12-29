@@ -177,9 +177,58 @@ def test_an_alpha_that_is_too_low_does_not_push_k_down():
         plain, other = gradient_of_k(False, alpha, k_true), gradient_of_k(True, alpha, k_true)
         assert (plain > 0).all()
         assert (other.abs() < 1e-9 * plain).all()
+        assert torch.equal(gradient_of_k('heated', alpha, k_true), other)
     # Below k = rate the pixel cools faster than k allows and no alpha >= 0 can make up for
     # it: k is pushed up.
     assert (gradient_of_k(True, 0.5 * ALPHA, 0.5 * rate) < 0).all()
+
+
+def test_heated_decouples_k_only_where_diffusion_heats_the_pixel():
+    seq, alpha, k, ambient = _inputs(torch.float64)
+    plain, everywhere, heated = (
+        _run(PDEResidualLoss(decoupled=d, **PLAIN), seq, alpha, k, ambient)
+        for d in (False, True, 'heated'))
+    _, lap, excess = PDEResidualLoss().equation_terms(seq, ambient)
+    warmed = (lap * excess).sum(1, keepdim=True) > 0
+    assert warmed.any() and (~warmed).any()
+    assert torch.equal(heated[0], plain[0]) and heated[1] == plain[1]
+    assert torch.allclose(heated[2], plain[2], rtol=1e-12, atol=0)
+    assert torch.allclose(heated[3][warmed], everywhere[3][warmed], rtol=1e-12, atol=0)
+    assert torch.allclose(heated[3][~warmed], plain[3][~warmed], rtol=1e-12, atol=0)
+    assert not torch.allclose(everywhere[3][~warmed], plain[3][~warmed])
+
+
+def test_a_k_that_is_too_low_inside_an_object_is_pushed_up():
+    # excess = 20 cos(0.2 x) exp(-RATE t): warmest in the middle, so diffusion cools it. The
+    # 5-point Laplacian of cos(0.2 x) is -Q cos(0.2 x) with Q = 2 - 2 cos(0.2), and the
+    # residual is (alpha * Q + k - rate) * excess, which alpha = ALPHA, k = rate - ALPHA * Q
+    # solve.
+    ALPHA, RATE, dt = 2.0, 0.6, 0.1
+    Q, rate = 2 - 2 * math.cos(0.2), math.sinh(RATE * dt) / dt
+    x = torch.arange(W, dtype=torch.float64) - W // 2
+    decay = torch.exp(-RATE * dt * torch.arange(T, dtype=torch.float64))
+    excess = 20 * decay.view(1, T, 1, 1) * torch.cos(0.2 * x).expand(1, 1, H, W)
+    ambient = torch.full((1, 1, 1, 1), 22.0, dtype=torch.float64)
+    inner = (..., slice(1, -1))                              # without the two edge columns
+
+    def gradient_of_k(decoupled, k):
+        maps = [torch.full((1, 1, H, W), v, dtype=torch.float64) for v in (ALPHA, k)]
+        loss = PDEResidualLoss(dt=dt, decoupled=decoupled, **PLAIN)
+        return _run(loss, ambient + excess, *maps, ambient)[3][inner]
+
+    k_true = rate - ALPHA * Q
+    assert k_true > 0
+    plain = gradient_of_k(False, 0.8 * k_true)
+    assert (plain < 0).all()                                 # a descent step raises k
+    assert torch.equal(gradient_of_k('heated', 0.8 * k_true), plain)
+    # With the best alpha of each pixel put in, a larger alpha hides that k is too low
+    assert (gradient_of_k(True, 0.8 * k_true).abs() < 1e-9 * plain.abs()).all()
+
+
+@pytest.mark.parametrize('bad', ['cooled', 'True', None, 2])
+def test_unknown_decoupled_is_refused(bad):
+    with pytest.raises(ValueError, match="decoupled must be False, True or 'heated'"):
+        PDEResidualLoss(decoupled=bad)
 
 
 # ---------------------------------------------------------------------------
@@ -221,7 +270,7 @@ def test_a_step_of_k_costs_less_across_a_temperature_step():
     assert _k_edge(elsewhere, k) == pytest.approx(cost, rel=1e-5)
 
 
-@pytest.mark.parametrize('decoupled', [False, True])
+@pytest.mark.parametrize('decoupled', [False, True, 'heated'])
 def test_k_edge_is_part_of_the_total_and_trains_only_k(decoupled):
     seq, alpha, k, ambient = _inputs(torch.float64)
     results = []
@@ -267,7 +316,7 @@ def test_trainer_passes_and_records_the_option(monkeypatch, run_main, capsys, he
     run_main(train_synthetic, '--data-dir', heat_pulse_dir, *SMALL, '--stage1-epochs', 1,
              '--stage2-epochs', 1, '--batch-size', 4, '--log-dir', tmp_path,
              *(['--border-aware-pde'] if option else []))
-    settings = (option, BORDER_AWARE_K_EDGE_W if option else 0)
+    settings = ('heated', BORDER_AWARE_K_EDGE_W) if option else (False, 0)
     assert used == [settings] * 2                            # one batch in each stage
     assert ('Physics loss: k trained on' in capsys.readouterr().out) == option
 
@@ -300,17 +349,24 @@ def test_ablations_are_refused(run_main, capsys, tmp_path, ablation):
     assert not (tmp_path / 'run').exists()
 
 
+def test_a_checkpoint_of_an_earlier_version_keeps_its_loss():
+    model = SyntheticModel(physics_hidden_dim=8, physics_out_dim=16, img_size=(32, 48),
+                           pde_decoupled=True, pde_k_edge_w=30.0)
+    ckpt = {'model_state': model.state_dict(), 'model_config': dict(model.model_config)}
+    assert build_model_from_checkpoint(ckpt)[0].pde_loss.decoupled is True
+
+
 def test_model_is_rebuilt_with_the_stored_settings():
     model = SyntheticModel(physics_hidden_dim=8, physics_out_dim=16, img_size=(32, 48),
-                           pde_decoupled=True, pde_k_edge_w=7.0, pde_k_edge_scale=1.5)
+                           pde_decoupled='heated', pde_k_edge_w=7.0, pde_k_edge_scale=1.5)
     ckpt = {'model_state': model.state_dict(), 'model_config': model.model_config}
 
     def settings(ckpt, **overrides):
         loss = build_model_from_checkpoint(ckpt, **overrides)[0].pde_loss
         return loss.decoupled, loss.k_edge_weight, loss.k_edge_scale
 
-    assert settings(ckpt) == (True, 7.0, 1.5)
-    with pytest.warns(UserWarning, match='pde_decoupled: True -> False'):    # a run-time setting
+    assert settings(ckpt) == ('heated', 7.0, 1.5)
+    with pytest.warns(UserWarning, match="pde_decoupled: 'heated' -> False"):    # a run-time setting
         assert settings(ckpt, pde_decoupled=False) == (False, 7.0, 1.5)
 
     # Files written before the option existed have none of the three entries
@@ -335,8 +391,22 @@ def test_stage2_only_warns_about_another_physics_loss(run_main, capsys, heat_pul
     with_, without = ('this run', 'the checkpoint') if option else ('the checkpoint', 'this run')
     warning = f'WARNING: {with_} uses --border-aware-pde and {without} does not'
     assert (warning in out) == ('uses --border-aware-pde' in out) == (bool(stored) != option)
-    # A file of the first version of the option: its physics loss also took rescaled samples
-    assert ('whose physics loss also took rescaled samples' in out) == (bool(stored) and option)
+    # A file of the first version of the option
+    assert ('whose physics loss also took rescaled samples and decoupled k from alpha at every '
+            'pixel; this run does not' in out) == (bool(stored) and option)
+
+
+def test_stage2_only_warns_about_an_earlier_version_of_the_option(run_main, capsys, heat_pulse_dir,
+                                                                  tmp_path):
+    torch.manual_seed(0)
+    model = SyntheticModel(img_size=(32, 48), pde_unscaled_only=True, pde_decoupled=True)
+    torch.save({'model_state': model.state_dict(), 'model_config': model.model_config,
+                'border_aware_pde': True}, tmp_path / 's1.pth')
+    run_main(train_synthetic, '--data-dir', heat_pulse_dir, *SMALL, '--stage2-only',
+             tmp_path / 's1.pth', '--stage2-epochs', 0, '--log-dir', tmp_path / 'run',
+             '--border-aware-pde')
+    assert ('earlier version of --border-aware-pde, whose physics loss decoupled k from alpha at '
+            'every pixel; this run does not' in capsys.readouterr().out)
 
 
 @pytest.mark.parametrize('stored_scale_aware', [False, True])
@@ -344,7 +414,7 @@ def test_stage2_only_between_two_runs_without_rescaled_samples(run_main, capsys,
                                                                tmp_path, stored_scale_aware):
     """Neither warning: the physics loss of both runs saw a pixel size of 1 only."""
     torch.manual_seed(0)
-    model = SyntheticModel(img_size=(32, 48), pde_unscaled_only=True)
+    model = SyntheticModel(img_size=(32, 48), pde_unscaled_only=True, pde_decoupled='heated')
     torch.save({'model_state': model.state_dict(), 'model_config': model.model_config,
                 'border_aware_pde': True, 'scale_aware_pde': stored_scale_aware},
                tmp_path / 's1.pth')
@@ -390,7 +460,7 @@ def _small_model(**kwargs):
 
 
 def _border_aware_model(**kwargs):
-    return _small_model(pde_decoupled=True, pde_k_edge_w=BORDER_AWARE_K_EDGE_W,
+    return _small_model(pde_decoupled='heated', pde_k_edge_w=BORDER_AWARE_K_EDGE_W,
                         pde_unscaled_only=True, **kwargs)
 
 
