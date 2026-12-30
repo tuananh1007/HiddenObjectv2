@@ -66,6 +66,8 @@ Physics loss next to objects:
                        at the lower rate alpha beside the objects was still far
                        too low when a Stage 1 of 240 steps ended. --stage1-lr
                        sets another rate; lower it if the loss jumps.
+                       The ambient temperature is then estimated by --ambient
+                       decay (see below).
                        It needs --num-frames 4 or more and cannot be combined
                        with --ablate-alpha or --ablate-k; --scale-aware-pde
                        changes nothing together with it. The weight was chosen
@@ -77,6 +79,22 @@ Physics loss next to objects:
                        the physics term (nan if none had), while total= counts
                        the term as 0 in the other batches; neither is comparable
                        with a run without the option.
+
+Ambient temperature in the physics loss:
+  --ambient            percentile (default without --border-aware-pde): the 10th
+                       percentile of the last frame. While the background still
+                       cools this is too high, and so is the k that the loss asks
+                       for in the background.
+                       decay (default with --border-aware-pde): the temperature
+                       that the coolest tenth of the image is cooling towards,
+                       from an exponential fitted to its mean in each frame. It
+                       is the percentile where the frames show no such decay
+                       (estimate_ambient in dataloader/thermal_sequence_dataset.py
+                       lists the conditions), so --time-mode shuffle, reverse and
+                       the repeat modes normally use the percentile. It was checked
+                       on generated scenes only. A common offset that differs from
+                       frame to frame, as cameras can have, disturbs it, most of
+                       all where the scene cools slowly.
 
 Time:
   --thermal-dt S       seconds between frames (default 0.1) for samples without a
@@ -134,7 +152,9 @@ Checkpoint contents (all files):
                  pde_unscaled_only (the physics loss also took rescaled samples)
                  or has pde_decoupled True (k was decoupled at every pixel,
                  which raised alpha inside objects), or if it has no stage1_lr
-                 (Stage 1 started at twice --lr)
+                 (Stage 1 started at twice --lr) or no ambient (percentile)
+  ambient        how the physics loss estimated the ambient temperature (--ambient;
+                 absent from files written before the entry existed: percentile)
   stage1_lr      learning rate at the start of Stage 1; None if the run had no
                  Stage 1 (absent from files written before the entry existed:
                  twice --lr)
@@ -192,6 +212,7 @@ from models.decoders.physics_decoder import PhysicsDecoder
 from models.attention.count_guided_attention import CountGuidedSpatialAttention
 from losses.physics_loss import PDEResidualLoss, ContrastiveThermalLoss
 from dataloader.thermal_sequence_dataset import (
+    AMBIENT_ESTIMATES,
     ThermalSequenceDataset,
     ThermalSequenceTrainPre,
     ThermalSequenceValPre,
@@ -1299,6 +1320,11 @@ def main():
                         help='Give the physics loss the pixel size of the randomly rescaled '
                              'training image, so that alpha is in pixels^2/s of the stored image '
                              'at every scale (default: pixel size 1 at every scale)')
+    parser.add_argument('--ambient',        default=None, choices=AMBIENT_ESTIMATES,
+                        help='Ambient temperature in the physics loss: the 10th percentile of the '
+                             'last frame, or the temperature that the coolest tenth of the image '
+                             'is cooling towards (default: percentile, with --border-aware-pde '
+                             'decay)')
     parser.add_argument('--border-aware-pde', action='store_true',
                         help='Physics loss for the background next to objects: where diffusion heats '
                              'a pixel, k is trained on the residual that the best alpha would '
@@ -1308,7 +1334,9 @@ def main():
                              'degrees warmer); the physics loss takes only samples that '
                              'training does not rescale, so Stage 1 does not rescale and Stage 2 '
                              'leaves rescaled samples out of this loss. Stage 1 starts at '
-                             f'{BORDER_AWARE_STAGE1_LR:g} times --lr unless --stage1-lr is given. '
+                             f'{BORDER_AWARE_STAGE1_LR:g} times --lr unless --stage1-lr is given, '
+                             'and the ambient temperature is estimated by --ambient decay unless '
+                             'percentile is given. '
                              'Needs --num-frames 4 or '
                              'more; not with --ablate-alpha or --ablate-k (default: the plain '
                              'residual)')
@@ -1339,6 +1367,8 @@ def main():
         args.stage1_lr = args.lr * (BORDER_AWARE_STAGE1_LR if args.border_aware_pde else 2)
     elif not args.stage1_lr > 0:
         parser.error('--stage1-lr must be positive')
+    if args.ambient is None:
+        args.ambient = 'decay' if args.border_aware_pde else 'percentile'
     if args.border_aware_pde and args.num_frames < 4:
         parser.error('--border-aware-pde needs --num-frames 4 or more: one alpha fits a single '
                      'interior frame, and k would not be trained')
@@ -1447,6 +1477,7 @@ def main():
             frame_interval=args.thermal_dt, time_mode=args.time_mode,
             count_follows_crop=args.count_follows_crop,
             return_pixel_size=args.scale_aware_pde or args.border_aware_pde,
+            ambient=args.ambient,
         )
 
     train_dataset = _train_dataset(train_pre)
@@ -1547,6 +1578,8 @@ def main():
         if args.scale_aware_pde:
             log.info('                --scale-aware-pde changes nothing then: every sample of '
                      'the physics loss has a pixel size of 1')
+    log.info(f'  Ambient:      {AMBIENT_ESTIMATES[args.ambient]} (--ambient {args.ambient}), '
+             f'in the physics loss')
     if args.fix_gamma0:
         log.info('  [CONTROL]     gate scalar gamma fixed at 0')
     if args.w_contrast > 0:
@@ -1617,6 +1650,7 @@ def main():
         'count_follows_crop': args.count_follows_crop,
         'scale_aware_pde':  args.scale_aware_pde,
         'border_aware_pde': args.border_aware_pde,
+        'ambient':          args.ambient,
         # None: this run had no Stage 1
         'stage1_lr': None if args.stage2_only or skip_stage1 else args.stage1_lr,
     }
@@ -1660,6 +1694,13 @@ def main():
                 log.info(f'    WARNING: the checkpoint comes from an earlier version of '
                          f'--border-aware-pde, whose physics loss {" and ".join(older)}; this '
                          f'run does not.')
+        # Files of tools/pretrain_physics_unlabeled.py, which has an estimate of its own
+        ckpt_ambient = ('the 5th percentile of the first frame' if 'encoder_state_dict' in ckpt
+                        else AMBIENT_ESTIMATES[ckpt.get('ambient', 'percentile')])
+        if ckpt_ambient != AMBIENT_ESTIMATES[args.ambient]:
+            log.info(f'    WARNING: the physics loss of the checkpoint took the ambient temperature '
+                     f'as {ckpt_ambient}, that of this run takes it as '
+                     f'{AMBIENT_ESTIMATES[args.ambient]}: the two ask for a different k.')
         log.info('    Weights loaded.\n')
     elif skip_stage1:
         log.info('--- Skipping Stage 1: --ablate-alpha and --ablate-k hold both maps constant, '

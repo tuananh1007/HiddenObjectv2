@@ -416,8 +416,8 @@ def test_stage2_only_between_two_runs_without_rescaled_samples(run_main, capsys,
     torch.manual_seed(0)
     model = SyntheticModel(img_size=(32, 48), pde_unscaled_only=True, pde_decoupled='heated')
     torch.save({'model_state': model.state_dict(), 'model_config': model.model_config,
-                'border_aware_pde': True, 'scale_aware_pde': stored_scale_aware},
-               tmp_path / 's1.pth')
+                'border_aware_pde': True, 'scale_aware_pde': stored_scale_aware,
+                'ambient': 'decay'}, tmp_path / 's1.pth')
     run_main(train_synthetic, '--data-dir', heat_pulse_dir, *SMALL, '--stage2-only',
              tmp_path / 's1.pth', '--stage2-epochs', 0, '--log-dir', tmp_path / 'run',
              '--border-aware-pde')

@@ -67,9 +67,11 @@ they are the same.
 "fit": for each image, and separately for objects and background, one alpha and one k by least
 squares on the equation alone, without smoothing: alpha from the pixels of the area it is
 scored on, k from all pixels. The ratio is the same in both units. Its limits:
-  - The loss takes the ambient temperature as the 10th percentile of the last frame. While
-    the background still cools this is too high, and the fitted k of the background too.
-    The column "true T_amb" repeats the fit with the true ambient temperature.
+  - It uses the estimate of the ambient temperature that the loss of the checkpoint used
+    (--ambient of tools/train_synthetic.py), as the loss optimum does. The 10th percentile
+    of the last frame is too high while the background still cools, and the fitted k of the
+    background is too then. The column "true T_amb" repeats the fit with the true ambient
+    temperature.
   - Noise in the Laplacian pulls alpha towards zero where the Laplacian is weak.
   - Frames are further apart than the time steps of the simulation.
   - Resizing blends the two sides of a border, which distorts alpha there. In the
@@ -130,7 +132,9 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_HERE)
 sys.path.insert(0, _ROOT)
 
-from dataloader.thermal_sequence_dataset import ThermalSequenceDataset, ThermalSequenceValPre
+from dataloader.thermal_sequence_dataset import (
+    AMBIENT_ESTIMATES, ThermalSequenceDataset, ThermalSequenceValPre,
+)
 from losses.physics_loss import PDEResidualLoss, prepare_times
 from models.encoders.physics_encoder import PhysicsEncoder
 from tools.eval_time_controls import _json_safe
@@ -437,14 +441,17 @@ UNITS = {'optimum_source_px': 'alpha_source_px', 'optimum_rescaled_px': 'alpha_r
 
 @torch.no_grad()
 def evaluate(encoder, data_dir, list_file, scale, num_frames, thermal_dt, device='cpu', band=3,
-             max_samples=None, with_optimum=True):
-    """Scores of the encoder and of the references at one scale, over the samples of list_file."""
+             max_samples=None, with_optimum=True, ambient='percentile'):
+    """
+    Scores of the encoder and of the references at one scale, over the samples of list_file.
+    ambient: the estimate of the ambient temperature that the references use.
+    """
     dataset = ThermalSequenceDataset(
         {'rgb_root': os.path.join(data_dir, 'RGB'),
          'thermal_root': os.path.join(data_dir, 'Thermal'),
          'gt_root': os.path.join(data_dir, 'Label'),
          'eval_source': list_file}, 'val', RescaledValPre(scale), num_frames,
-        frame_interval=thermal_dt)
+        frame_interval=thermal_dt, ambient=ambient)
     dataset.file_names = dataset.file_names[:max_samples]
 
     pixels, factors, stored_frames = {}, [], set()
@@ -550,7 +557,8 @@ def read_references(path, comparison, scales):
     if not isinstance(report, dict) or not isinstance(report.get('scales'), list):
         stop(damaged)
     for key, here in comparison.items():
-        there = report.get(key)
+        # Files written before the entry existed all used the percentile
+        there = report.get(key, 'percentile' if key == 'ambient' else None)
         if key == 'sha1':
             for folder, digest in here.items():
                 if not isinstance(there, dict) or there.get(folder) != digest:
@@ -596,6 +604,7 @@ def _is_complete(scores, unit):
 def load_encoder(path, device, **overrides):
     """
     (physics encoder, settings) of a checkpoint. The settings are num_frames, thermal_dt,
+    ambient (how its loss estimated the ambient temperature; 'percentile' if not recorded),
     trained_in (SOURCE, RESCALED, 'one scale' or 'unknown'), img_size (None if not recorded)
     and notes, a list of remarks on how the checkpoint was trained.
     """
@@ -625,7 +634,7 @@ def load_encoder(path, device, **overrides):
             notes.append(f'trained with --ablate-{name}: its {name} map is constant')
     return model.physics_encoder, {
         'num_frames': cfg['num_frames'], 'thermal_dt': cfg['thermal_dt'],
-        'trained_in': trained_in, 'notes': notes,
+        'trained_in': trained_in, 'notes': notes, 'ambient': ckpt.get('ambient', 'percentile'),
         'img_size': cfg['img_size'] if ckpt.get('model_config') else None}
 
 
@@ -648,7 +657,7 @@ def _load_pretrained_encoder(path, ckpt, device, backbone_type=None, num_frames=
     print(f'  Loaded {path}: all weights matched (physics encoder only, {cfg["thermal_encoder"]})')
     return encoder.to(device).eval(), {
         'num_frames': num_frames, 'thermal_dt': thermal_dt, 'trained_in': 'one scale',
-        'img_size': None,
+        'img_size': None, 'ambient': 'percentile',
         'notes': ['pre-training does not rescale images, so it says nothing about other scales',
                   'its loss took the ambient temperature as the 5th percentile of the first frame, '
                   'not as in the loss optimum and the fit']}
@@ -849,17 +858,20 @@ def main():
     except (ValueError, RuntimeError, pickle.UnpicklingError, EOFError) as e:
         raise SystemExit(f'ERROR: {ckpt_path} cannot be used: {e}')
     # What the loss optimum depends on, besides the scale. Nothing here belongs to the checkpoint
-    # except the number and the distance of the frames.
+    # except the number and the distance of the frames and the ambient estimate.
     comparison = {'data_dir': data_dir, 'split': args.split, 'samples': names, 'band': args.band,
                   'num_frames': cfg['num_frames'], 'thermal_dt': cfg['thermal_dt'],
-                  'sha1': content_hashes(data_dir, names)}
+                  'ambient': cfg['ambient'], 'sha1': content_hashes(data_dir, names)}
     earlier = read_references(references, comparison, args.scales) if references else {}
     results = [{**evaluate(encoder, data_dir, list_file, scale, cfg['num_frames'], cfg['thermal_dt'],
-                           args.device, args.band, args.max_samples, solve),
+                           args.device, args.band, args.max_samples, solve, cfg['ambient']),
                 **earlier.get(scale, {})} for scale in args.scales]
 
     print(f'\nPhysics maps against the truth: {ckpt_path}')
     print(f'Data: {list_file} ({len(names)} samples)   alpha trained in: {cfg["trained_in"]}')
+    if results[0]['fit']:
+        print(f'Ambient temperature in the {"fit" if args.no_loss_optimum else "loss optimum and the fit"}: '
+              f'{AMBIENT_ESTIMATES[cfg["ambient"]]}.')
     if references:
         print(f'Loss optimum taken from {references}.')
     if cfg['img_size'] and sizes != {tuple(cfg['img_size'])}:

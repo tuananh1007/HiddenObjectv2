@@ -5,7 +5,7 @@ Compresses thermal deviation from ambient by a scaling factor α:
 
     T_new(x,y,t) = T_amb + α × (T_old(x,y,t) − T_amb) + ε
 
-where T_amb = 10th-percentile of the last frame (same estimator used by
+where T_amb = 10th-percentile of the last frame (the default estimate of
 the data loader), α ∈ (0, 1), and ε ~ N(0, noise_std²).
 
 This is physically equivalent to applying a weaker heat pulse:

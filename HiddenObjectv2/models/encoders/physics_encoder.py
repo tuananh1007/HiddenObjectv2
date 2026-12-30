@@ -276,7 +276,7 @@ class ThermographicFeatures(nn.Module):
     logarithmic above (0.001/s gives 0.013, 0.01/s 0.12, 0.1/s 0.39, 1/s 0.70).
 
     Ambient is estimated as the 10th percentile of the last frame, as the data
-    loader does.
+    loader does by default.
 
     With one frame, channels 1 to 3 are zero; with two, channel 2 is zero.
     """

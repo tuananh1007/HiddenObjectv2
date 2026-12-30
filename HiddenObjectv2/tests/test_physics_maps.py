@@ -585,7 +585,7 @@ def test_references_from_an_earlier_call(trained_run, heat_pulse_dir, tmp_path):
 def test_references_of_another_comparison_are_refused(data, tmp_path):
     names, path = (data / 'test.txt').read_text().split(), tmp_path / 'r.json'
     here = {'data_dir': str(data), 'split': 'test', 'samples': names, 'band': 3, 'num_frames': 4,
-            'thermal_dt': 0.1, 'sha1': tool.content_hashes(str(data), names)}
+            'thermal_dt': 0.1, 'ambient': 'percentile', 'sha1': tool.content_hashes(str(data), names)}
     cell = dict.fromkeys(tool.REGIONS, {'median_ratio': 1})
     optimum = {s: {unit: dict.fromkeys(tool.AREAS, cell), 'k': cell} for s, unit in tool.UNITS.items()}
     good = {**here, 'scales': [{'scale': 1.0, 'fit': {}, **optimum}, {'scale': 0.75, **optimum}]}
@@ -596,6 +596,8 @@ def test_references_of_another_comparison_are_refused(data, tmp_path):
 
     assert read((0.75, 1)) == {1: optimum, 0.75: optimum}
     assert read(data_dir=f'{data}/../{data.name}/') and read(ckpt='other.pth')
+    good.pop('ambient')                     # a file from before the entry existed
+    assert read()
     for changes, message in (
             ({'scales': good['scales'][1:]}, 'holds no scale 1'),
             ({'scales': [{**good['scales'][0], 'optimum_source_px': None}]}, 'holds no loss optimum'),
@@ -624,6 +626,7 @@ def test_references_of_another_comparison_are_refused(data, tmp_path):
             ({'num_frames': 3}, 'num_frames is 3 there and 4 here'),
             ({'thermal_dt': 0.5}, 'thermal_dt is 0.5 there and 0.1 here'),
             ({'band': None}, 'band is None there and 3 here'),
+            ({'ambient': 'decay'}, 'ambient is decay there and percentile here'),
             ({'sha1': None}, 'made with other files in Truth/')):
         with pytest.raises(SystemExit) as stop:
             read(**changes)

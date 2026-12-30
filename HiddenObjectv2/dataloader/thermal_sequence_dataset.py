@@ -48,6 +48,62 @@ import torch.utils.data as data
 from PIL import Image as _PILImage
 
 
+# How T_amb can be estimated, see estimate_ambient()
+AMBIENT_ESTIMATES = {
+    'percentile': 'the 10th percentile of the last frame',
+    'decay': 'the temperature that the coolest tenth of the pixels is cooling towards',
+}
+
+
+def estimate_ambient(seq: np.ndarray, times: np.ndarray, method: str = 'percentile') -> float:
+    """
+    Ambient temperature of a scene from its frames.
+
+    'percentile': the 10th percentile of the last frame. Too high while the coolest part of
+        the scene is still cooling.
+    'decay': the temperature that the coolest part is cooling towards. A surface without heat
+        flow from its neighbours follows T_amb + A · exp(−k·t); this curve is fitted to the
+        mean of the tenth of the pixels with the lowest mean over the frames. That tenth has
+        to be mostly of one material: a slowly cooling one in it, or a sensor that drifts,
+        shifts the estimate. It is 'percentile' where the frames do not show a decay: fewer
+        than 3 frames; less than 0.1 degree of cooling from the first frame to the last; a
+        deviation from the curve (root mean square) of more than 5% of that cooling; or an
+        estimate that lies more than twice that cooling below the last value. The curve has
+        three parameters, so with 3 or 4 frames the deviation says little, and the last
+        condition is what bounds the error.
+
+    Args:
+        seq:   [T, H, W] temperatures in degrees
+        times: [T] seconds, increasing
+    """
+    percentile = float(np.percentile(seq[-1], 10))
+    if method == 'percentile' or len(seq) < 3:
+        return percentile
+    mean = seq.mean(axis=0)
+    curve = seq[:, mean <= np.quantile(mean, 0.1)].mean(axis=1, dtype=np.float64)
+    cooling = curve[0] - curve[-1]
+    if not cooling >= 0.1:
+        return percentile
+
+    # Least squares: T_amb and A are linear for a given rate; the rate is searched on a grid
+    # that is refined three times around the best value.
+    t = np.asarray(times, np.float64) - times[0]
+    low, high = np.log(0.05 / t[-1]), np.log(30 / t[-1])
+    for _ in range(4):
+        grid = np.linspace(low, high, 41)
+        basis = np.exp(-np.exp(grid)[:, None] * t)                        # [rates, T]
+        centred = basis - basis.mean(axis=1, keepdims=True)
+        A = centred @ curve / (centred ** 2).sum(axis=1)
+        ambient = curve.mean() - A * basis.mean(axis=1)
+        error = ((ambient[:, None] + A[:, None] * basis - curve) ** 2).mean(axis=1)
+        best = int(np.argmin(error))
+        low, high = grid[max(best - 1, 0)], grid[min(best + 1, 40)]
+    ambient = float(ambient[best])
+    decays = (A[best] > 0 and np.sqrt(error[best]) <= 0.05 * cooling
+              and curve[-1] - ambient <= 2 * cooling)
+    return ambient if decays else percentile
+
+
 # ---------------------------------------------------------------------------
 # Preprocessing transforms
 # ---------------------------------------------------------------------------
@@ -213,6 +269,7 @@ class ThermalSequenceDataset(data.Dataset):
                       repeat_mean   time-mean frame T times
                     T_amb is estimated from the frames that are returned, so it
                     carries nothing from frames the control removed.
+        ambient:    How T_amb is estimated, see estimate_ambient().
 
         count_follows_crop: Multiply the object count by the fraction of the object pixels
                     that the crop shows (see ThermalSequenceTrainPre.apply). A count of
@@ -227,8 +284,12 @@ class ThermalSequenceDataset(data.Dataset):
 
     def __init__(self, setting: dict, split_name: str, preprocess=None, num_frames: int = 8,
                  frame_interval: float = 0.1, time_mode: str = 'none',
-                 count_follows_crop: bool = False, return_pixel_size: bool = False):
+                 count_follows_crop: bool = False, return_pixel_size: bool = False,
+                 ambient: str = 'percentile'):
         super().__init__()
+        if ambient not in AMBIENT_ESTIMATES:
+            raise ValueError(f'ambient must be one of {list(AMBIENT_ESTIMATES)}, got {ambient!r}')
+        self.ambient = ambient
         if (count_follows_crop or return_pixel_size) and not hasattr(preprocess, 'apply'):
             raise ValueError('count_follows_crop and return_pixel_size need a preprocess that '
                              'reports its geometry, such as ThermalSequenceTrainPre')
@@ -281,9 +342,7 @@ class ThermalSequenceDataset(data.Dataset):
         # ---- Thermal Sequence --------------------------------------
         thermal_seq, times = self._load_thermal(name)  # [T, H, W], [T] float32
 
-        # Estimate ambient temperature from the last frame's background
-        # (or from a scene-wide percentile if full coverage is available)
-        T_amb = float(np.percentile(thermal_seq[-1], 10))
+        T_amb = estimate_ambient(thermal_seq, times, self.ambient)
 
         # ---- Ground Truth ------------------------------------------
         gt_path = os.path.join(self.gt_root, name + self.gt_format)
