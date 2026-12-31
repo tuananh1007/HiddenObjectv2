@@ -225,7 +225,11 @@ python tools/prepare_flir_adas_thermal.py \
     --flir-root datasets/FLIR_ADAS_v2 --out-root datasets_by_video \
     --height 373 --width 548 --split-by-video --val-fraction 0.1 --class-specific-labels
 
-# IRTPVC, read from datasets/IRTPVC: seconds between two source frames. 1.0 is a placeholder: set your camera's interval
+# IRTPVC from the published recordings → datasets/PVC_Infrared (see "Runs on Real Recordings")
+python tools/prepare_real_data.py pvc --src datasets/raw/irtpvc.zip
+
+# IRTPVC from an intermediate folder datasets/IRTPVC that is not part of the release: seconds between
+# two of its frames. 1.0 is a placeholder
 python tools/prepare_new_datasets.py --dataset irtpvc --irtpvc-frame-interval 1.0
 
 # KFuji, Leave-One-Tree-Out: in each fold one tree for testing, one for validation, one for training
@@ -235,6 +239,7 @@ python tools/make_loto_splits.py --data-dir datasets/KFuji_HiddenFruits_Ellipse 
 - **FLIR without `--split-by-video`:** every video is cut at 80% of its sequences. Consecutive sequences overlap, so train and test share frames and videos. The two subsets are cut separately, so a Person training sequence can be a Vehicle test sequence. By default, both subsets also label every annotated object, of any class.
 - **FLIR `--val-fraction F`** needs `--split-by-video`. F is a fraction of all videos, and at least one is taken. They come from the training videos; the test videos stay the same.
 - **FLIR frame times:** `--frame-interval` (default 0.5 s) is the time between two annotated frames, which are 15 video frames apart at about 30 fps. It is a nominal value: the images carry no time stamps.
+- **IRTPVC:** the published recordings hold 1810 frames at 10 frames per second. `tools/prepare_new_datasets.py` reads a folder with 32 frames per plate instead; how those were taken from the recordings is not recorded, so their interval is unknown. Use `tools/prepare_real_data.py`, which writes the true times.
 - **Leave-One-Tree-Out folds:** give the trainer all three lists of a fold with `--train-file`, `--val-file` and `--test-file`. It looks for `val.txt` only in the dataset folder, not in the fold. If the dataset folder has a `val.txt`, its samples are pooled with those of `train.txt` and `test.txt` before the folds are built, so that file can hold images of the held-out tree: for folds without a validation tree, pass `--val-file none`. `scripts/run_loto.sh` builds its folds without validation trees, removes a fold's `val.txt`, and passes `--val-file none` when the dataset folder has a `val.txt`.
 - **CART:** run `tools/prepare_cart.py` before `tools/prepare_new_datasets.py --dataset cart`, which reads its split lists. Samples in neither list are split by file name, 80% to train, so neighbouring frames of one flight may be on both sides. The tool prints a warning when that happens. The labels are land-cover classes without instances, so no `Counts/` is written and the samples do not train the count heads; `--legacy-counts` writes the number of classes in each image, as earlier versions did. The four frames of a sequence are copies of one image: they hold no change over time, the physics loss has no signal on them, and no `Times/` is written. The tool stops if `datasets/CART_HR/Counts` is left from an earlier run and `--legacy-counts` is not given.
 - **CitrusFarm:** `tools/prepare_new_datasets.py --dataset citrusfarm` writes `Times/` from the frame numbers in the file names, with `--citrusfarm-frame-interval` seconds (default 0.1, a 10 Hz camera) between consecutive numbers. The files carry no rate, so set the interval if your frames were thinned out and numbered anew. The tool stops if a name has no frame number or the numbers do not increase; `--citrusfarm-no-times` leaves the folder out, as earlier versions did.
@@ -255,6 +260,7 @@ The experiment scripts read the folders below. `HiddenFruits_HeatPulse`, `_Passi
 | `datasets/HiddenFruits_HeatPulse_Occ` | `python tools/generate_synthetic_data.py --mode heat_pulse --occlude-rgb --out-dir datasets/HiddenFruits_HeatPulse_Occ` |
 | `datasets/HiddenFruits_HeatPulse_Occ_HR` | Read by `tools/prepare_v1_data.py`. The release records no command for it |
 | `datasets/HiddenFruits_Real` | Data download. The release has no script that builds it |
+| `datasets/PVC_Infrared`, `datasets/HiddenFruits_Real8` | `tools/prepare_real_data.py`, see [Runs on Real Recordings](#runs-on-real-recordings) |
 | `datasets/CitrusFarm_HR` | `python tools/prepare_new_datasets.py --dataset citrusfarm`, which reads `datasets/CitrusFarm/CitrusFarm_processed/`. The release has no script that builds that input from the raw data. Used for physics pre-training only |
 | `datasets_v1/` | `python tools/prepare_v1_data.py --dataset all` (for the V1 baselines) |
 
@@ -509,6 +515,7 @@ bash scripts/run_ijcv_multiseed_flir.sh     # Multi-seed (42,43,44) on FLIR
 bash scripts/run_ijcv_temporal_ablation.sh  # T=1,2,4,8 ablation (T=1,2,4 on FLIR)
 
 # Not part of run_ijcv_all.sh
+bash scripts/run_real.sh check pvc          # Real recordings, see the next section
 bash scripts/run_all_full_res.sh            # KFuji (VMamba); HeatPulse, Passive and FLIR (stub)
 bash scripts/run_ablations.sh               # PhysicsEncoder ablations: constant α, constant k
 bash scripts/run_scale_aware_pde.sh         # Heat-pulse and KFuji with and without
@@ -523,6 +530,106 @@ The scripts depend on datasets and checkpoints that other commands produce. Each
 
 - Phase 1 of `run_ijcv_all.sh` evaluates FLIR checkpoints at paths that no released script writes. Set `PERSON_CKPT` and `VEHICLE_CKPT` to your own, for example those from `run_ijcv_multiseed_flir.sh`.
 - `run_all_phases.sh` trains the reference runs `logs/hiddenfruit_real_seed42`, `43` and `44` unless they exist. A seed folder is kept when its `train.log` shows a completed run or when it holds `ckpt/best.pth`; any other seed folder is deleted and retrained.
+
+### Runs on Real Recordings
+
+Most results of this project come from generated scenes, or from thermal frames that were simulated from the label. `scripts/run_real.sh` trains and compares models on two sets that a thermal camera recorded:
+
+| Set | What it is | Question |
+|-----|------------|----------|
+| `pvc` | PVC-Infrared: 19 PVC plates with defects at several depths under the surface, heated by one flash, 3 minutes each (public) | Do 8 frames help over the best single one? Does their order matter? Does the physics loss help? |
+| `citrus` | HiddenFruits_Real: 8 clips of a potted citrus tree, filmed by hand | Does thermal data add anything to RGB? Exploratory |
+
+**Status: prepared, not run.** The data preparation, the rules without a network and the whole chain of steps were tested on the real files, on a CPU with tiny images. No training at full size has been made, and nothing here was tested on a GPU.
+
+```bash
+mkdir -p datasets/raw
+
+# PVC-Infrared, 3 GB, no account needed
+curl -L -o datasets/raw/irtpvc.zip https://www.kaggle.com/api/v1/datasets/download/ziangwei/irtpvc
+
+bash scripts/run_real.sh prepare   pvc datasets/raw/irtpvc.zip   # → datasets/PVC_Infrared, 1 minute
+bash scripts/run_real.sh check     pvc         # GPU, disk space, data, folds, options
+bash scripts/run_real.sh baselines pvc         # rules without a network (CPU, 1 minute)
+bash scripts/run_real.sh pilot     pvc         # 4 epochs of each kind of run: memory, projected hours
+bash scripts/run_real.sh full      pvc quick   # 3 runs: a first impression, no verdict
+bash scripts/run_real.sh full      pvc tune    # 6 runs: chooses the learning rate
+bash scripts/run_real.sh full      pvc split   # 12 runs: the published split
+bash scripts/run_real.sh full      pvc folds   # 60 runs: the other 5 folds
+bash scripts/run_real.sh summary   pvc         # tables; verdicts once "split" and "folds" are complete
+```
+
+Two more tiers are optional and give no verdicts: `features` (54 runs, the `features` encoder at full resolution) and `border` (18 runs, `--border-aware-pde`).
+
+PVC-Infrared is published under CC BY 4.0, and its page adds "for academic and research use only". Please cite its [paper](https://doi.org/10.3390/app13052901).
+
+For `citrus`, put `HiddenFruits_Real.zip` from the [data folder](#hiddenfruits-datasets-our-data-provided-separately) into `datasets/raw/`. The tiers are different, and no learning rate is tuned:
+
+```bash
+bash scripts/run_real.sh prepare   citrus datasets/raw/HiddenFruits_Real.zip   # → datasets/HiddenFruits_Real8
+bash scripts/run_real.sh check     citrus
+bash scripts/run_real.sh baselines citrus
+bash scripts/run_real.sh pilot     citrus
+bash scripts/run_real.sh full      citrus arms      # 64 runs
+bash scripts/run_real.sh full      citrus physics   # 16 runs
+bash scripts/run_real.sh summary   citrus
+```
+
+The citrus runs need the VMamba weights and, by estimate, a GPU with 16 GB. The PVC runs should fit into 8 GB.
+
+- **Time.** The pilot measures it on your GPU. Scaled from the FLIR runs of this project, one run of either set may take about 15 minutes, so about 20 hours for the verdicts on PVC. This is a guess. On a large GPU, `JOBS_PER_GPU=3` trains three models at once.
+- **Stopping is safe.** Finished runs are kept, and the same command continues with the rest. An interrupted run starts again from its beginning.
+- **Do not change the code between the runs.** Each run stores its git commit, and the summary gives no verdicts from runs of different commits. `summary pvc --allow-mixed-code` overrides this, for changes that cannot affect a training. Runs on data that was prepared anew are refused.
+- **Try the chain first** with `SMOKE=1 bash scripts/run_real.sh full pvc quick`, which needs no GPU. Its scores mean nothing.
+
+**Arms.** The arms of one set share folds and seeds and differ only as listed. The PVC arms use the `stub` backbone, because that set has no RGB images.
+
+| Arm | Input and loss | Comparison |
+|-----|----------------|------------|
+| D0 | 8 frames in order, `factored3d` encoder at half resolution, no physics loss | with the pixel regression below |
+| D5 | the best single frame, 31 s after the flash | D0 − D5, **time** |
+| D1 | the 8 frames shuffled, a fixed order for each sample | D0 − D1, **order** |
+| D3 | D0 with the physics loss, 100 epochs of Stage 1 first | D3 − D0, **physics** |
+| D4 | D3 with `--border-aware-pde` | D4 − D3, no verdict: the flag changes the training of k at object borders, takes the physics loss only on images that were not rescaled, and lowers the Stage 1 learning rate |
+| P0, P5, P1 | as D0, D5, D1 with the `features` encoder at full resolution | no verdict, see below |
+| C1, C5, C2, C3, C4 | citrus: RGB only, thermal only, RGB + mean frame, RGB + 8 frames, C3 with the physics loss; `features` encoder | C3 − C1 and C3 − colour regression |
+
+What each comparison can show:
+
+- **Time:** whether this network, given the 8 frames themselves, finds the defects better than from the best single frame.
+- **Order:** whether a gain needs the frames in their order. The backbone sees only their mean, which shuffling does not change, so this is a lower limit.
+- **Physics:** whether this physics loss with its Stage 1 changes the segmentation. It is not a test of physics-informed learning in general.
+- **`features` arms:** only what the five fixed maps of that encoder are worth. The network gets these maps and the mean frame but no single frame, so it loses the best frame when it gets eight. A pixel regression on exactly these inputs reaches 0.497, on the 8 frames 0.545. "P0 is no better than P5" would therefore not mean that time is useless.
+
+**What counts as a result** was fixed before any run, in `tools/summarize_real.py`:
+
+- **PVC:** the unit is the plate (19), scored when it is in the test fold and averaged over 3 seeds. "Helps" or "hurts" needs p < 0.05 in a sign-flip test over the plates, corrected for the three comparisons, and a mean difference of at least 0.03 object IoU. Anything else is "inconclusive", which does not mean "no effect". Plates of one fold share their networks, so the differences are also printed per fold.
+- **Citrus:** the unit is the clip (8), not the window. "Beats" needs 7 of the 8 clips and an interval above 0.
+- The learning rate is the only tuned setting. It is chosen with D0 and D5 on the validation plates of fold 0, which are the test plates of fold 1. The `features` arms use the same value without a search of their own.
+
+**The bar without a network** (`tools/real_baselines.py`, fitted on the training list of each fold, mean object IoU over plates or clips):
+
+| Set | Rule | Object IoU |
+|-----|------|-----------|
+| PVC | one threshold on the best single frame | 0.485 |
+| PVC | logistic regression per pixel, 8 frames | 0.545 |
+| PVC | the same at half resolution, as in D0 to D4 | 0.549 |
+| PVC | logistic regression per pixel, mean of the 8 frames | 0.262 |
+| Citrus | one threshold on the mean frame | 0.050 |
+| Citrus | a disc at the mean fruit position of the 6 training clips | 0.122 |
+| Citrus | logistic regression per pixel on colour | 0.221 |
+
+If D0 stays below 0.549, the network adds nothing over looking at each pixel alone. All scores are taken at full resolution.
+
+**Limits.**
+
+- **PVC values are camera counts**, not degrees: (count − count before the flash) / 100. The RGB input is a grey image.
+- **The physics loss does not describe a flash-heated plate well.** Heat flows into the depth, so the surface cools roughly like t^(−1/2), while the loss assumes a constant cooling rate k and flow along the surface only. The 8 frames are also far apart. α and k fitted here have no physical meaning.
+- **PVC cannot tell the two estimates of the ambient temperature apart** (`--ambient percentile` and `decay`): they agree within 0.01 there.
+- **The published split has three test plates.** The authors of the set report an average IoU of 0.722 on them; their input, networks and averaging differ, so the numbers are not directly comparable.
+- **PVC says nothing about leaves**, and the citrus set hardly tests "hidden": the fruit is mostly visible in RGB in clips 0, 1, 4 and 7, partly in 2, 3 and 6, barely in 5. It hangs at nearly the same height in all clips.
+- **Citrus has 912 windows but 8 scenes.** Neighbouring windows share 7 of 8 frames; the preparation keeps 15 separate ones per clip. The camera is held by hand, and the median temperature of the image drifts by about 2 °C within a clip, so a gain from 8 frames can come from motion or drift. The time between frames is not recorded; `--thermal-dt 2.5` is nominal.
+- With batch 4 and 12 or 13 training plates, an incomplete last batch of an epoch is dropped. This is the same for all arms. Runs on a GPU are not repeatable to the last digit.
 
 ---
 
@@ -1031,7 +1138,7 @@ This project is licensed under the MIT License — see [LICENSE](LICENSE) for de
 
 The VMamba backbone code (adapted from Wan et al.) is also MIT licensed.
 
-**Dataset licenses:** KFuji RGB-DS (academic use), FLIR ADAS v2 (FLIR non-commercial), IRTPVC (research use). See respective dataset pages.
+**Dataset licenses:** KFuji RGB-DS (academic use), FLIR ADAS v2 (FLIR non-commercial), IRTPVC (CC BY 4.0, "for academic and research use only"). See respective dataset pages.
 
 ---
 
