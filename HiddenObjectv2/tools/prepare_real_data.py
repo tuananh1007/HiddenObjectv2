@@ -34,8 +34,9 @@ pvc     PVC-Infrared: 19 PVC plates with round defects at several depths under t
         frames, where most defects are not yet visible, dominate it.
         G_002 ... G_020 are its half-size copies, for training with folds_half_frame/.
 
-citrus  HiddenFruits_Real: 8 clips of a potted citrus tree, each cut into 114 windows of 8 frames
-        that start one frame apart. --src is the unpacked folder HiddenFruits_Real or its .zip file.
+citrus  HiddenFruits_Real: 8 clips of a potted citrus tree (FLIR One thermal camera), each cut into
+        114 windows of 8 frames that start one frame apart. --src is the unpacked folder
+        HiddenFruits_Real or its .zip file.
 
         Neighbouring windows share 7 of their 8 frames, so only every 8th window is kept: 15 per
         clip, without a common frame. Three folders with the same samples are written:

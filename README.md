@@ -155,7 +155,7 @@ If the file is missing or does not fit the backbone, training **stops with an er
 | **HiddenFruits_HeatPulse** | Synthetic apples under active heat-pulse acquisition |
 | **HiddenFruits_Passive** | Same scenes under passive (diurnal) acquisition |
 | **HiddenFruits_LowContrast** | Reduced thermal contrast variant |
-| **HiddenFruits_Real** | Real orchard thermal sequences (near-IR → thermal mapping) |
+| **HiddenFruits_Real** | Real thermal and RGB sequences of a potted citrus tree, recorded by hand with a FLIR One thermal camera, in °C |
 
 **Download:** <https://ucla.box.com/s/0modrmuhdiug20fe0v7mo2kr2i0bczof> (~20 GB, 16 datasets)
 
@@ -538,7 +538,7 @@ Most results of this project come from generated scenes, or from thermal frames 
 | Set | What it is | Question |
 |-----|------------|----------|
 | `pvc` | PVC-Infrared: 19 PVC plates with defects at several depths under the surface, heated by one flash, 3 minutes each (public) | Do 8 frames help over the best single one? Does their order matter? Does the physics loss help? |
-| `citrus` | HiddenFruits_Real: 8 clips of a potted citrus tree, filmed by hand | Does thermal data add anything to RGB? Exploratory |
+| `citrus` | HiddenFruits_Real: 8 clips of a potted citrus tree, filmed by hand with a FLIR One thermal camera | Does thermal data add anything to RGB? Exploratory |
 
 **Status: prepared, not run.** The data preparation, the rules without a network and the whole chain of steps were tested on the real files, on a CPU with tiny images. No training at full size has been made, and nothing here was tested on a GPU.
 
@@ -629,6 +629,7 @@ If D0 stays below 0.549, the network adds nothing over looking at each pixel alo
 - **The published split has three test plates.** The authors of the set report an average IoU of 0.722 on them; their input, networks and averaging differ, so the numbers are not directly comparable.
 - **PVC says nothing about leaves**, and the citrus set hardly tests "hidden": the fruit is mostly visible in RGB in clips 0, 1, 4 and 7, partly in 2, 3 and 6, barely in 5. It hangs at nearly the same height in all clips.
 - **Citrus has 912 windows but 8 scenes.** Neighbouring windows share 7 of 8 frames; the preparation keeps 15 separate ones per clip. The camera is held by hand, and the median temperature of the image drifts by about 2 °C within a clip, so a gain from 8 frames can come from motion or drift. The time between frames is not recorded; `--thermal-dt 2.5` is nominal.
+- **The citrus thermal frames are coarser than their size.** They are stored at 480×360, but each is a 160×120 image enlarged three times.
 - With batch 4 and 12 or 13 training plates, an incomplete last batch of an epoch is dropped. This is the same for all arms. Runs on a GPU are not repeatable to the last digit.
 
 ---
